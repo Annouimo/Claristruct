@@ -21,7 +21,7 @@
 
 ## 产品规划
 
-见 [PRODUCT.md](PRODUCT.md)。可迁移的设计经验见 [EXPERIENCE.md](EXPERIENCE.md)。
+见 [PRODUCT.md](PRODUCT.md)。可迁移的设计经验见 [EXPERIENCE.md](EXPERIENCE.md)。首轮实施计划见 [IMPLEMENTATION.md](IMPLEMENTATION.md)。
 
 ## 验收
 
