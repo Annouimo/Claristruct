@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
 #[derive(Serialize, Debug, Clone)]
@@ -32,6 +33,8 @@ pub struct Symbol {
     pub decorators: Vec<String>,
     pub docstring: Option<String>,
     pub span: Span,
+    pub preview: Option<String>,
+    pub digest: String,
 }
 
 #[derive(Serialize)]
@@ -45,6 +48,7 @@ pub struct Import {
 pub struct Target {
     pub file: usize,
     pub name: Option<String>,
+    pub evidence: &'static str,
 }
 
 #[derive(Serialize)]
@@ -156,6 +160,14 @@ pub fn extract(
                     decorators,
                     docstring,
                     span: wrapper.into(),
+                    digest: Sha256::digest(text(wrapper, source).as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                    preview: (kind != "class"
+                        && wrapper.end_position().row - wrapper.start_position().row <= 8
+                        && wrapper.byte_range().len() <= 640)
+                        .then(|| text(wrapper, source).to_owned()),
                 });
                 definitions.insert(node.id(), id);
             }
@@ -240,6 +252,7 @@ mod tests {
             |module, name| {
                 (module == ".kernel").then(|| Target {
                     file: 4,
+                    evidence: "relative import",
                     name: name.map(str::to_owned),
                 })
             },

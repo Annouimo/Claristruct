@@ -16,23 +16,32 @@ pub struct Entry {
     pub name: String,
     pub kind: &'static str,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_commit: Option<String>,
     #[serde(skip)]
-    oid: String,
+    pub oid: String,
+    #[serde(skip)]
+    pub raw_path: Vec<u8>,
     pub size: Option<usize>,
     pub valid_path: bool,
 }
 
 pub struct Snapshot {
-    root: PathBuf,
+    pub root: PathBuf,
     pub project: String,
     pub commit: String,
     pub entries: Vec<Entry>,
     files: HashMap<String, usize>,
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
-        .args(["--no-replace-objects", "--no-lazy-fetch", "-C"])
+        .args([
+            "--no-replace-objects",
+            "--no-lazy-fetch",
+            "--literal-pathspecs",
+            "-C",
+        ])
         .arg(path)
         .args(args)
         .env_remove("GIT_DIR")
@@ -87,7 +96,7 @@ impl Snapshot {
                 "--end-of-options",
                 &format!("{reference}^{{commit}}"),
             ],
-        )?)?
+        ).with_context(|| format!("Cannot resolve {reference:?} to a commit in {}. Verify the repository path and fetch the requested history", root.display()))?)?
         .trim()
         .to_owned();
         ensure!(
@@ -138,7 +147,9 @@ impl Snapshot {
                 name: String::from_utf8_lossy(name).into_owned(),
                 kind,
                 mode: mode.to_owned(),
+                link_commit: (kind == "submodule").then(|| oid.clone()),
                 oid,
+                raw_path: raw_path.to_vec(),
                 size,
                 valid_path: std::str::from_utf8(raw_path).is_ok(),
             });
