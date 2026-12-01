@@ -33,7 +33,7 @@ Claristruct 是可扩展的知识表达、组织、验证与转换基础设施�
 
 ## 首版运行
 
-首版是由 Git diff 驱动的工程阅读器。当前产品与施工规范以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为准。启动、AI 工作流、静态构建和 PIC 验证见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+首版是由 Git diff 驱动的工程阅读器。当前产品与施工规范以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为准。启动、可选 MDX 环境、AI 工作流、静态构建和 PIC 验证见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ### 安装与离线帮助
 

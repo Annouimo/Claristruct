@@ -9,3 +9,5 @@
 7. Discuss tradeoffs with the maintainer outside Claristruct. Follow the project's normal commit and merge process.
 
 Run `claristruct --help` and individual commands with `--help` for the installed version's interface.
+
+Markdown and MDX may share the same document list. Use read --document PATH for original MDX, and add --json for source ranges and statically known links. Static queries do not execute Node or evaluate expressions. The optional mdx command runs trusted project code with local user permissions. Obtain explicit authorization before using --allow-build or installing its dependencies. Review the compiled payload before exporting it with build --include-mdx --scope .

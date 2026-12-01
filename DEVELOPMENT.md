@@ -102,3 +102,40 @@ sh scripts/test-install-linux.sh target/release/claristruct
 - HTML 文档差异在渲染结构一致时尽量标识变化文本。数学、代码块或结构变化保留完整新旧块。源码行内差异显示共同前后缀之间的范围，复杂改动仍需看完整 Diff。Git 重命名提示仅用于两侧都有提交的比较。
 - 有效工作区按最终文件内容采样，暂存后再次编辑时可通过 Git 单独查看暂存内容。大于 2 MiB 的工作区文件和不支持的工作区条目会明确报错，可比较提交快照读取文件身份。大仓库比较与多浏览器性能尚未验收。
 - 可靠语法关联限 Python。显式导入符号只作为候选，LSP 仍未接入。AI 工作记录继续可选持久化，后续格式和生命周期仍待决定。
+
+## MDX 开发分支
+
+Markdown 与 MDX 共用 documents 的顺序和 Git 比较。MDX 的 YAML、正文、模块声明和组件由 Rust 静态划分，定位使用原始行号。read --document PATH 输出源码，加 --json 可获得区块范围及静态可解析的 Markdown 知识链接。动态表达式由 Astro 构建。静态解析不完整时仍可查看原文和完整 Diff。
+
+### 默认环境
+
+    npm --prefix mdx-builder ci
+    claristruct mdx --project /path/to/repo --target HEAD --builder ./mdx-builder --allow-build
+    claristruct serve --project /path/to/repo --target HEAD
+
+构建器需要 Node.js 24，构建脚本和锁文件必须与 Claristruct 源码匹配。mdx 默认目标为有效工作区，历史目标可传 Git 引用。分别构建基准与目标后，阅读页可切换两侧。网页刷新只读取快照和已有缓存。读取源码、查询和普通 Markdown 运行均无需 Node.js。
+
+### 已有 Astro 工程
+
+先在已授权的独立依赖目录运行项目自己的 npm ci，再执行：
+
+    claristruct mdx --project /path/to/notes --target HEAD --builder ./mdx-builder \
+      --dependencies /path/to/notes --project-config astro.config.mjs --allow-build
+
+项目锁文件须与所选提交字节一致。构建复用 Astro 7、原组件、现有 unified 处理器的 remark/rehype 插件和 Vite 配置。临时入口只渲染所选讲义，移除 Cloudflare 适配器与发布路由，并接入来源定位和 KaTeX 样式。构建命令及依赖环境由本次 CLI 操作明确授权。工具不自动安装依赖。
+
+### 缓存、隔离与静态导出
+
+- --allow-build 授权 Node/Astro 以本机进程权限运行所选工程代码。构建使用临时目录和已安装的依赖目录。项目代码仍具当前用户权限，只在信任项目上使用。
+- 缓存位于 config --show 所示用户目录下的 mdx/。缓存按仓库、快照内容、工具脚本和默认锁文件隔离。构建请求还校验 Node 版本、依赖环境、项目配置入口和所选锁文件。更换依赖环境时按诊断移走相应缓存项再构建。失败可继续看原文和 Diff。
+- 浏览器通过无同源权限的 iframe 执行组件，只允许打包脚本与内嵌资源。文本位置、高度和链接通过受限消息传递。静态包把编译文档存为 JSON，仅在隔离框架中加载。
+- 审查产物后可使用 build --scope . --include-mdx --target HEAD 携带预构建交互。可执行文档可能嵌入跨目录依赖，目前仅允许显式整仓导出。默认排除私人工作记录。发布前应检查工程代码是否自行嵌入了其他私人内容。
+- 依赖实时服务、外网请求或其他动态资产的组件可能无法运行。已支持常见内嵌图片、SVG 和字体。现有工程适配已在 Astro 7 的 unified 管线验证，其他处理器及集成私有 MDX 参数仍未覆盖。组件比较以整篇独立新旧构建为单位。
+
+### MDX 验收记录
+
+- why-notes 固定在 6663ae65b38801c4d8668214e37f3ecdf1f3bbf0。独立 clone 只增加 claristruct.toml，依序列出 src/content/notes/maxwell-equations/index.mdx 与 src/content/notes/uniform-continuity/index.mdx。两篇原文、组件及依赖保持原样。浏览器实测 TeachingFigure 图形、麦克斯韦矢量场切换、小框右移、KaTeX 与框架隔离。复现时用本节已有工程命令构建并设置 MDX_NOTES_PROJECT。
+- 运行 python3 scripts/mdx-pic-fixture.py /path/to/electric-propulsion-lab /path/to/new-pic-fixture。对隔离副本的 HEAD^ 和 HEAD 分别运行默认 mdx 命令。两个提交的主题正文相同，区别仅为共享数据。设置 MDX_PIC_PROJECT 指向该副本。测试覆盖混排、SVG、表格、公式、组件交互、折叠内容、源码关联、原文和版本选择。
+- 用 build --project /path/to/new-pic-fixture --base HEAD^ --target HEAD --scope . --include-mdx --output /path/to/new-static-site 构建静态包。设置 MDX_STATIC_SITE 指向该目录，再与上文的 Playwright 环境变量一起跑 npm --prefix frontend run test:e2e。静态验证在普通 HTTP 子路径完成，互动时仅使用站内 GET。
+- Linux x64 上通过 12 项 Rust、8 项 Chromium 测试，前端检查零错误、零警告，生产与内嵌构建、Linux 安装／卸载回归均通过。无 Node 的 PATH 下 Markdown 和 MDX 只读查询正常，未授权构建未写缓存。另验证了工作区构建、缓存命中、故障后原文回退及失败前后 Git 状态一致。
+- macOS ARM64 完成 Linux 交叉编译与 Mach-O 格式检查。macOS 和 Windows 的原生运行及 Node 构建验收未完成。

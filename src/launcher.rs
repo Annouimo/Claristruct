@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, App, Input, Shared, error, frontend::Frontend, guard, nonce, project, reader_action,
-    reader_view, setup,
+    ApiError, App, Input, Shared, error, frontend::Frontend, guard, mdx_frame, nonce, project,
+    reader_action, reader_view, setup,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -194,6 +194,7 @@ pub async fn run(port: Option<u16>, no_browser: bool, assets: Option<PathBuf>) -
         .with_state(app);
     let reader_routes = Router::new()
         .route("/api/reader.json", get(reader_view))
+        .route("/api/mdx-frame/{side}/{fingerprint}/{key}", get(mdx_frame))
         .route("/api/reader/{token}", post(reader_action))
         .with_state(reader);
     let url = format!("http://127.0.0.1:{port}/");

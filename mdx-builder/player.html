@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+</head><body><script>
+if (window.origin === 'null' && window.parent !== window) {
+  addEventListener('message', function load(event) {
+    if (event.source !== parent || event.data?.claristruct !== 'load-document' ||
+        typeof event.data.html !== 'string' || event.data.html.length > 32 * 1024 * 1024) return
+    removeEventListener('message', load)
+    document.open()
+    document.write(event.data.html)
+    document.close()
+  })
+}
+</script></body></html>

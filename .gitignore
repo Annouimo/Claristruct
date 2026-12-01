@@ -4,3 +4,5 @@
 
 /frontend/test-results/
 /frontend/playwright-report/
+
+/mdx-builder/node_modules/

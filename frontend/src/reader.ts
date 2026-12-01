@@ -3,7 +3,7 @@ import { highlight } from './highlight'
 import { katex } from '@mdit/plugin-katex'
 
 export type Range = { path: string; start: number; end: number }
-export type Focus = { id: number; title: string; document: string | null; markdown: string; ranges: Range[]; changes: string[]; document_range: [number, number] | null; deleted: boolean }
+export type Focus = { id: number; title: string; document: string | null; markdown: string; ranges: Range[]; changes: string[]; document_range: [number, number] | null; deleted: boolean; mdx_kind?: string | null }
 export type Change = { id: string; path: string; side: 'target' | 'base' | 'metadata'; line: number | null; text: string; target_anchor: number | null }
 export type Definition = Range & { name: string; signature: string; comment: string | null }
 export type File = { path: string; before: string | null; after: string | null; identity: string; excluded: boolean; present_before: boolean; present_after: boolean }
@@ -15,8 +15,8 @@ type WorkRecord = {
   base: string | null; check?: WorkCheck;
   self_check?: WorkCheck & { responses: Record<string, { response: string; handoff: boolean }> }
 }
-export type View = { token: string; static_site: boolean; changed: boolean; repository: string; tool_version: string; model: {
-  title: string; base: string | null; target: string | null; fingerprint: string; foci: Focus[]; files: File[];
+export type View = { token: string; static_site: boolean; changed: boolean; repository: string; tool_version: string; mdx?: Record<string, Partial<Record<Side, string>>>; model: {
+  title: string; base: string | null; target: string | null; fingerprint: string; base_fingerprint?: string | null; foci: Focus[]; historical_mdx?: Focus[]; files: File[];
   changes: Change[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
   labels: Record<string, Range>; base_labels: Record<string, Range>;
   base_definitions: Record<string, Definition[]>; base_imports: Record<string, Record<string, string[]>>; imports: Record<string, Record<string, string[]>>;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import MdxFrame from './MdxFrame.svelte'
   import { onMount, tick } from 'svelte'
   import { codeRows } from './codelines'
   import { diff, load, render, renderChanged, referencePath, submit, tree, type Folder, type Annotation, type Change, type File, type Focus, type Range, type View } from './reader'
@@ -18,10 +19,13 @@
   let narrowPane = $state<'reader' | 'source'>('reader')
   let share = $state('')
   let notice = $state('')
+  let outsideLink = $state('')
   let diffText = $state<string>()
   let diffTitle = $state('')
   let requestId = 0
   let sourceOffset = 0
+  let mdxMode = $state<Record<string, 'target' | 'base' | 'source'>>({})
+  let mdxJump = $state(0)
   let split = $state(49)
   let reader = $state<HTMLElement>()
   let source = $state<HTMLElement>()
@@ -30,7 +34,7 @@
   const model = $derived(view?.model)
   const changes = $derived(new Map(model?.changes.map(change => [change.id, change])))
   const files = $derived(new Map(model?.files.filter(file => !file.excluded).map(file => [file.path, file])))
-  const focus = $derived(model?.foci.find(item => item.id === active))
+  const focus = $derived(model?.foci.find(item => item.id === active) ?? model?.historical_mdx?.find(item => item.id === active))
   const changed = $derived(model?.foci.filter(item => item.changes.length) ?? [])
   const documentGroups = $derived.by(() => {
     const docs = new Map<string, Focus[]>()
@@ -72,7 +76,7 @@
   const nextIndex = $derived(changed.findIndex(item => item.id === active))
   const refKey = $derived(view && `claristruct:position:${view.repository}:${model?.base_selection}:${model?.target_selection}`)
 
-  function isDocument(path: string) { return /\.(md|markdown)$/i.test(path) }
+  function isDocument(path: string) { return /\.(md|markdown|mdx)$/i.test(path) }
   function savePosition() {
     if (!refKey) return
     try {
@@ -87,6 +91,7 @@
     target = next.model.target_selection
     exploration = undefined
     diffText = undefined
+    if (!retain) mdxMode = {}
     active = next.model.foci.find(item => previous && item.document === previous.path && item.title === previous.title
       && item.document_range?.[0] === previous.line && item.deleted === previous.deleted)?.id ??
       next.model.foci.find(item => !item.deleted && item.document)?.id ?? next.model.foci[0]?.id
@@ -126,7 +131,17 @@
     share = ''
     if (source) source.scrollTop = 0
     await tick()
-    if (scroll) document.getElementById('focus-' + item.id)?.scrollIntoView({ block: 'start' })
+    if (scroll && item.mdx_kind && item.document) {
+      const side = item.deleted ? 'base' : 'target'
+      if (mdxMode[item.document] !== 'source') mdxMode[item.document] = frameUrl(item.document, side) ? side : 'source'
+      await tick()
+      const destination = document.getElementById('focus-' + item.id)
+      if (destination) destination.scrollIntoView({ block: 'start' })
+      else {
+        document.getElementById('mdx-' + item.document)?.scrollIntoView({ block: 'start' })
+        mdxJump++
+      }
+    } else if (scroll) document.getElementById('focus-' + item.id)?.scrollIntoView({ block: 'start' })
     savePosition()
   }
   function move(direction: number) {
@@ -160,7 +175,16 @@
     const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-reference]')
     if (!link || !item.document) return
     event.preventDefault()
-    const ref = referencePath(item.document, link.dataset.reference ?? '')
+    followLink(item, link.dataset.reference ?? '')
+  }
+  function followLink(item: Focus, href: string) {
+    if (/^https?:\/\//i.test(href)) {
+      outsideLink = href
+      notice = '讲义中的外部链接'
+      return
+    }
+    if (!item.document) return
+    const ref = referencePath(item.document, href)
     if (!ref || !files.has(ref.path)) { notice = '此引用在当前范围内不可用。'; return }
     if (isDocument(ref.path)) {
       const doc = documentGroups.find(([path]) => path === ref.path)?.[1].filter(block => !block.deleted)
@@ -173,6 +197,33 @@
       explore({ ...(range ?? { path: ref.path, start: 1, end: Infinity }), side: item.deleted ? 'base' : undefined })
     }
   }
+  function frameUrl(path: string, side: 'target' | 'base') {
+    const key = view?.mdx?.[path]?.[side]
+    const snapshot = side === 'base' ? model?.base_fingerprint : model?.fingerprint
+    if (!key || !snapshot) return undefined
+    return view?.static_site ? `./mdx/${side}/${key}.json` : `./api/mdx-frame/${side}/${snapshot}/${key}`
+  }
+  function frameFocus(blocks: Focus[], side: 'target' | 'base', line: number) {
+    const containsLine = (block: Focus) => block.document_range &&
+      block.document_range[0] <= line && block.document_range[1] >= line
+    if (side === 'target') return blocks.find(block => !block.deleted && containsLine(block))
+    return blocks.find(block => block.deleted && containsLine(block)) ??
+      model?.historical_mdx?.find(block => block.document === blocks[0]?.document && containsLine(block))
+  }
+
+  function mdxMarks(blocks: Focus[], side: 'base' | 'target') {
+    const marks: [number, 'document' | 'linked' | 'deleted'][] = []
+    for (const block of blocks) {
+      if (block.deleted !== (side === 'base') || !block.document_range) continue
+      if (matches(block, change => change.path === block.document)) {
+        marks.push([block.document_range[0], block.deleted ? 'deleted' : 'document'])
+      } else if (matches(block, change => change.path !== block.document)) {
+        marks.push([block.document_range[0], 'linked'])
+      }
+    }
+    return marks
+  }
+
   function matches(item: Focus, predicate: (change: Change) => boolean) {
     return item.changes.some(id => { const item = changes.get(id); return item !== undefined && predicate(item) })
   }
@@ -351,7 +402,7 @@
   </div>
   {#if error}<div class="message error" role="alert">{error}</div>{/if}
   {#if view.changed}<div class="message" role="status">比较范围已变化，当前显示上一次快照。<button onclick={() => operation('refresh')}>刷新快照</button></div>{/if}
-  {#if notice}<div class="message" role="status">{notice}<button onclick={() => { notice = ''; share = '' }} aria-label="关闭提示">×</button></div>{/if}
+  {#if notice}<div class="message" role="status">{notice}{#if outsideLink}<a href={outsideLink} target="_blank" rel="noopener noreferrer">在新标签页打开</a>{/if}<button onclick={() => { notice = ''; share = ''; outsideLink = '' }} aria-label="关闭提示">×</button></div>{/if}
   {#if share}<textarea id="reference-text" aria-label="复制引用内容" readonly value={share}></textarea>{/if}
   <div class="pane-picker" aria-label="阅读区域">
     <button onclick={() => narrowPane = 'reader'} aria-pressed={narrowPane === 'reader'}>知识正文</button>
@@ -371,8 +422,30 @@
         {/if}
         {#if !model.changes.length}<p class="no-change">当前比较范围没有变更。可继续阅读全文与源码。</p>{/if}
         {#each documentGroups as [path, blocks] (path)}
-          <section class="document-section" aria-label={path}>
+          {@const mdx = path.toLowerCase().endsWith('.mdx')}
+          {@const mode = mdxMode[path] ?? (blocks.every(item => item.deleted) ? 'base' : 'target')}
+          {@const url = mdx && mode !== 'source' ? frameUrl(path, mode) : undefined}
+          <section id={mdx ? 'mdx-' + path : undefined} class="document-section" aria-label={path}>
             <div class="document-path"><span>{path}</span>{#if fileStats.has(path)}<button onclick={() => showDiff(path)}>Markdown Diff</button>{/if}</div>
+            {#if mdx}
+              <div class="mdx-options" aria-label={'MDX 视图 ' + path}>
+                <button aria-pressed={mode === 'target'} onclick={() => mdxMode[path] = 'target'}>目标构建</button>
+                <button aria-pressed={mode === 'base'} onclick={() => mdxMode[path] = 'base'} disabled={!model.base}>基准构建</button>
+                <button aria-pressed={mode === 'source'} onclick={() => mdxMode[path] = 'source'}>原文与变更</button>
+              </div>
+            {/if}
+            {#if url && mode !== 'source'}
+              {#key url}
+                <MdxFrame {url} packaged={view.static_site} marks={mdxMarks(blocks, mode)} title={path + ' · ' + (mode === 'base' ? '基准' : '目标')}
+                  line={focus?.document === path ? focus.document_range?.[0] : undefined} jump={mdxJump}
+                  onfocus={line => { const item = frameFocus(blocks, mode, line); if (item) void select(item) }}
+                  onlink={(href, line) => { const item = frameFocus(blocks, mode, line); if (item) followLink(item, href) }} />
+              {/key}
+              {#if focus?.document === path}{@render localNotes(focus)}{/if}
+            {:else}
+              {#if mdx && mode !== 'source'}
+                <p class="no-change">当前版本尚无 MDX 构建。以下显示原文与变更。使用 <code>claristruct mdx --help</code> 查看显式构建命令。</p>
+              {/if}
             {#each blocks as item (item.id)}
               {@const ownChange = matches(item, change => change.path === item.document)}
               {@const linkedChange = matches(item, change => change.path !== item.document)}
@@ -385,11 +458,16 @@
                   if ((event.target as HTMLElement).closest('a[data-reference]')) linkClick(event, item)
                   else if (!(event.target as HTMLElement).closest('a') && !window.getSelection()?.toString()) void select(item)
                 }}>
-                  {@html renderPassage(item, blocks)}
+                  {#if item.mdx_kind && (mode === 'source' || item.mdx_kind !== 'markdown')}
+                    <pre><code>{item.markdown}</code></pre>
+                  {:else}
+                    {@html renderPassage(item, blocks)}
+                  {/if}
                 </div>
                 {@render localNotes(item)}
               </article>
             {/each}
+            {/if}
           </section>
         {/each}
         {#if indexed.length}

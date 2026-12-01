@@ -12,3 +12,5 @@
 用 `claristruct guide --agent` 查阅 AI 工作流，用 `claristruct <命令> --help` 查询当前参数。遇到残留锁先确认相关进程已退出。工具不会自动清理锁或修复损坏记录。
 
 阅读页可比较 main 的 merge-base、空树、具体引用和工作区。用上一处、下一处或 J/K 跳转变化，普通滚动浏览全文。工程全景、源码符号、完整 Diff 和复制引用位于实现栏；右栏探索后可返回关联位置。静态构建的比较范围固定。
+
+配置的文档列表可以混合 Markdown 和 MDX。构建交互讲义前，通过 claristruct mdx --help 查阅接入方式，并显式授权信任工程。阅读页可切换目标、基准和原文。预构建导出使用 build --include-mdx --scope .。

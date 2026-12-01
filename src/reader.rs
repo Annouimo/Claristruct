@@ -24,7 +24,9 @@ pub struct Model {
     pub base: Option<String>,
     pub target: Option<String>,
     pub fingerprint: String,
+    pub base_fingerprint: Option<String>,
     pub foci: Vec<Focus>,
+    pub historical_mdx: Vec<Focus>,
     pub files: Vec<DisplayFile>,
     pub changes: Vec<Change>,
     pub diagnostics: Vec<Diagnostic>,
@@ -224,6 +226,12 @@ pub fn build(
             .map(|item| item.id.clone())
             .collect();
     }
+    let mut historical_mdx = old_knowledge
+        .foci
+        .iter()
+        .filter(|focus| focus.mdx_kind.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
     // Keep changed old Markdown blocks next to their target location. Parsing the
     // complete old block preserves formulas, links and table structure.
     let mut deleted = BTreeMap::<usize, Vec<Focus>>::new();
@@ -288,10 +296,15 @@ pub fn build(
             changes: group.iter().map(|item| item.id.clone()).collect(),
             document_range: None,
             deleted: false,
+            mdx_kind: None,
         });
     }
     for (id, focus) in foci.iter_mut().enumerate() {
         focus.id = id;
+    }
+    for (index, focus) in historical_mdx.iter_mut().enumerate() {
+        focus.id = foci.len() + index;
+        focus.deleted = true;
     }
     knowledge.foci = foci;
     for focus in knowledge.foci.iter().filter(|focus| !focus.deleted) {
@@ -407,7 +420,9 @@ pub fn build(
         base: old.commit.clone(),
         target: target.commit.clone(),
         fingerprint: target.fingerprint(),
+        base_fingerprint: base.map(Version::fingerprint),
         foci: knowledge.foci,
+        historical_mdx,
         files,
         changes,
         diagnostics: knowledge.diagnostics,

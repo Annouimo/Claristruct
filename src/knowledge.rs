@@ -26,6 +26,7 @@ pub struct Focus {
     pub changes: Vec<String>,
     pub document_range: Option<[usize; 2]>,
     pub deleted: bool,
+    pub mdx_kind: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -166,45 +167,87 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
             .filter_map(|span| text.get(span))
             .collect::<Vec<_>>()
             .join("\n");
-        for (block, mut title, start) in markdown_blocks(text, &path) {
-            let source = if references.is_empty() {
+        let blocks = if crate::mdx::is_mdx(&path) {
+            match mdx_blocks(text, &path) {
+                Ok(blocks) => blocks,
+                Err(error) => {
+                    result.diagnostics.push(warning(
+                        "unknown",
+                        &path,
+                        format!("MDX static parsing failed: {error}"),
+                    ));
+                    vec![Block {
+                        text,
+                        title: path.clone(),
+                        line: 1,
+                        kind: Some("unparsed".into()),
+                        links: vec![],
+                    }]
+                }
+            }
+        } else {
+            markdown_blocks(text, &path)
+                .into_iter()
+                .map(|(text, title, line)| Block {
+                    text,
+                    title,
+                    line,
+                    kind: None,
+                    links: vec![],
+                })
+                .collect()
+        };
+        for Block {
+            text: block,
+            mut title,
+            line: start,
+            kind,
+            mut links,
+        } in blocks
+        {
+            let source = if references.is_empty() || kind.is_some() {
                 block.to_owned()
             } else {
                 format!("{block}\n\n{references}\n")
             };
+            if kind.is_none() {
+                for event in Parser::new_ext(&source, Options::all()) {
+                    if let Event::Start(Tag::Link { dest_url, .. }) = event {
+                        links.push(dest_url.into_string());
+                    }
+                }
+            }
             let mut ranges = Vec::new();
-            for event in Parser::new_ext(&source, Options::all()) {
-                if let Event::Start(Tag::Link { dest_url, .. }) = event {
-                    let Some((raw_path, raw_label)) = dest_url.split_once('#') else {
-                        continue;
-                    };
-                    if raw_path.is_empty() || raw_path.contains(':') || raw_path.starts_with("//") {
-                        continue;
+            for dest_url in links {
+                let Some((raw_path, raw_label)) = dest_url.split_once('#') else {
+                    continue;
+                };
+                if raw_path.is_empty() || raw_path.contains(':') || raw_path.starts_with("//") {
+                    continue;
+                }
+                let target = relative(&path, raw_path);
+                let python = target
+                    .as_deref()
+                    .is_some_and(|target| target.ends_with(".py"))
+                    || raw_path.ends_with(".py");
+                if !python {
+                    continue;
+                }
+                let label = percent_encoding::percent_decode_str(raw_label).decode_utf8_lossy();
+                let key = target.map(|target| format!("{target}#{label}"));
+                if let Some((key, range)) = key
+                    .as_ref()
+                    .and_then(|key| result.labels.get(key).map(|range| (key, range)))
+                {
+                    if used.insert((result.foci.len(), key.clone())) {
+                        ranges.push(range.clone());
                     }
-                    let target = relative(&path, raw_path);
-                    let python = target
-                        .as_deref()
-                        .is_some_and(|target| target.ends_with(".py"))
-                        || raw_path.ends_with(".py");
-                    if !python {
-                        continue;
-                    }
-                    let label = percent_encoding::percent_decode_str(raw_label).decode_utf8_lossy();
-                    let key = target.map(|target| format!("{target}#{label}"));
-                    if let Some((key, range)) = key
-                        .as_ref()
-                        .and_then(|key| result.labels.get(key).map(|range| (key, range)))
-                    {
-                        if used.insert((result.foci.len(), key.clone())) {
-                            ranges.push(range.clone());
-                        }
-                    } else {
-                        result.diagnostics.push(warning(
-                            "error",
-                            &path,
-                            format!("Missing or invalid source link {dest_url}"),
-                        ));
-                    }
+                } else {
+                    result.diagnostics.push(warning(
+                        "error",
+                        &path,
+                        format!("Missing or invalid source link {dest_url}"),
+                    ));
                 }
             }
             if title.is_empty() {
@@ -222,6 +265,7 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
                     start + block.trim_end_matches('\n').matches('\n').count(),
                 ]),
                 deleted: false,
+                mdx_kind: kind,
             });
         }
     }
@@ -294,9 +338,109 @@ fn import_candidate(
 }
 
 fn markdown_path(path: &str) -> bool {
+    if crate::mdx::is_mdx(path) {
+        return true;
+    }
     path.rsplit_once('.').is_some_and(|(_, extension)| {
         extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
     })
+}
+
+struct Block<'a> {
+    text: &'a str,
+    title: String,
+    line: usize,
+    kind: Option<String>,
+    links: Vec<String>,
+}
+
+fn mdx_blocks<'a>(source: &'a str, path: &str) -> Result<Vec<Block<'a>>, String> {
+    use markdown::mdast::Node;
+    let mut options = markdown::ParseOptions::mdx();
+    options.mdx_esm_parse = Some(Box::new(|source| {
+        let mut parser = tree_sitter::Parser::new();
+        let grammar = tree_sitter_javascript::LANGUAGE.into();
+        if parser.set_language(&grammar).is_ok()
+            && parser.parse(source, None).is_some_and(|tree| {
+                let root = tree.root_node();
+                !root.has_error()
+                    && root.named_children(&mut root.walk()).all(|node| {
+                        matches!(
+                            node.kind(),
+                            "import_statement" | "export_statement" | "comment"
+                        )
+                    })
+            })
+        {
+            markdown::MdxSignal::Ok
+        } else {
+            markdown::MdxSignal::Eof(
+                "Unresolved JavaScript module declaration".into(),
+                "claristruct".to_owned().into(),
+                "mdx-module".to_owned().into(),
+            )
+        }
+    }));
+    options.constructs.frontmatter = true;
+    options.constructs.gfm_table = true;
+    options.constructs.math_flow = true;
+    options.constructs.math_text = true;
+    let ast = markdown::to_mdast(source, &options).map_err(|error| error.to_string())?;
+    let Some(nodes) = ast.children() else {
+        return Ok(vec![]);
+    };
+    let refs = nodes
+        .iter()
+        .filter_map(|node| match node {
+            Node::Definition(reference) => {
+                Some((reference.identifier.as_str(), reference.url.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    fn collect(node: &Node, refs: &BTreeMap<&str, &str>, result: &mut Vec<String>) {
+        match node {
+            Node::Link(link) => result.push(link.url.clone()),
+            Node::LinkReference(link) => {
+                if let Some(url) = refs.get(link.identifier.as_str()) {
+                    result.push((*url).into());
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                collect(child, refs, result);
+            }
+        }
+    }
+    let mut title = path.rsplit('/').next().unwrap_or(path).to_owned();
+    Ok(nodes
+        .iter()
+        .filter_map(|node| {
+            let pos = node.position()?;
+            let kind = match node {
+                Node::MdxjsEsm(_) => "module",
+                Node::MdxJsxFlowElement(_) => "component",
+                Node::MdxFlowExpression(_) => "expression",
+                Node::Yaml(_) => "frontmatter",
+                _ => "markdown",
+            };
+            if matches!(node, Node::Heading(_)) {
+                title = node.to_string();
+            }
+            let mut links = vec![];
+            collect(node, &refs, &mut links);
+            let text = source.get(pos.start.offset..pos.end.offset)?;
+            Some(Block {
+                text,
+                title: title.clone(),
+                line: pos.start.line,
+                kind: Some(kind.into()),
+                links,
+            })
+        })
+        .collect())
 }
 
 fn markdown_blocks<'a>(source: &'a str, path: &str) -> Vec<(&'a str, String, usize)> {
@@ -490,5 +634,23 @@ fn labels(path: &str, source: &str, knowledge: &mut Knowledge) {
             path,
             format!("Unclosed range {name} at line {line}"),
         ));
+    }
+}
+
+#[cfg(test)]
+mod mdx_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mdx_positions_and_links_without_evaluating_expressions() {
+        let source = "---\ntitle: Café\n---\n\nimport Widget from './Widget.astro'\n\nexport const value = (() => { throw Error('never executes') })()\n\n# 工程\n\n[标签](model.py#point)\n\n<Widget value={value} />\n";
+        let blocks = mdx_blocks(source, "reading.mdx").unwrap();
+        assert_eq!(blocks[0].kind.as_deref(), Some("frontmatter"));
+        assert_eq!(blocks[1].kind.as_deref(), Some("module"));
+        assert_eq!(blocks[1].line, 5);
+        assert_eq!(blocks[2].kind.as_deref(), Some("module"));
+        assert_eq!(blocks[4].links, ["model.py#point"]);
+        assert_eq!(blocks[4].line, 11);
+        assert_eq!(blocks[5].kind.as_deref(), Some("component"));
     }
 }

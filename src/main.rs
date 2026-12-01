@@ -6,6 +6,7 @@ mod git;
 mod grouping;
 mod knowledge;
 mod launcher;
+mod mdx;
 mod project;
 mod python;
 mod reader;
@@ -165,6 +166,21 @@ enum Command {
         #[arg(long)]
         assets: Option<PathBuf>,
     },
+    /// Explicitly build full MDX documents in an isolated snapshot directory.
+    Mdx {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value = "worktree")]
+        target: String,
+        #[arg(long)]
+        builder: PathBuf,
+        #[arg(long, requires = "project_config")]
+        dependencies: Option<PathBuf>,
+        #[arg(long, requires = "dependencies")]
+        project_config: Option<String>,
+        #[arg(long)]
+        allow_build: bool,
+    },
     Build {
         #[command(flatten)]
         input: Input,
@@ -172,6 +188,9 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         scope: String,
+        /// Copy prebuilt executable MDX output after inspecting it for publication.
+        #[arg(long)]
+        include_mdx: bool,
         #[arg(long)]
         assets: Option<PathBuf>,
     },
@@ -288,6 +307,7 @@ struct View<'a> {
     static_site: bool,
     changed: bool,
     tool_version: &'static str,
+    mdx: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 impl App {
@@ -320,6 +340,7 @@ impl App {
                 .unwrap_or("Git repository"),
             model: &self.model,
             static_site: false,
+            mdx: mdx::available(&self.root, &self.model),
             changed: self.changed,
             tool_version: env!("CARGO_PKG_VERSION"),
         })
@@ -353,6 +374,27 @@ async fn work<T: Send + 'static>(
 
 async fn reader_view(State(app): State<Shared>) -> Result<Response, ApiError> {
     work(app, |app| Ok(app.view())).await
+}
+
+async fn mdx_frame(
+    State(app): State<Shared>,
+    RoutePath((side, fingerprint, key)): RoutePath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    work(app, move |app| {
+        let expected = match side.as_str() {
+            "target" => Some(app.model.fingerprint.as_str()),
+            "base" => app.model.base_fingerprint.as_deref(),
+            _ => None,
+        };
+        ensure!(expected == Some(&fingerprint), "The MDX snapshot changed");
+        let path = mdx::artifact(&app.root, &app.model, &side, &key)?;
+        Ok((
+            [(header::CONTENT_SECURITY_POLICY, mdx::FRAME_POLICY)],
+            axum::response::Html(fs::read_to_string(path)?),
+        )
+            .into_response())
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -423,7 +465,7 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
             .headers()
             .get("sec-fetch-site")
             .is_some_and(|value| value == "cross-site")
-        || request.method() == Method::POST
+        || (request.method() == Method::POST || origin.is_some())
             && origin != host.map(|host| format!("http://{host}")).as_deref()
     {
         return (
@@ -433,10 +475,13 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
             .into_response();
     }
     let api = request.uri().path().starts_with("/api/");
+    let frame = request.uri().path().starts_with("/api/mdx-frame/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    if !frame {
+        headers.insert(header::CONTENT_SECURITY_POLICY,"frame-src 'self'; default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+    }
     headers.insert("x-dns-prefetch-control", "off".parse().unwrap());
     if api {
         headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -455,6 +500,7 @@ async fn serve(input: Input, port: u16, assets: Option<PathBuf>) -> Result<()> {
     let port = listener.local_addr()?.port();
     let routes = Router::new()
         .route("/api/reader.json", get(reader_view))
+        .route("/api/mdx-frame/{side}/{fingerprint}/{key}", get(mdx_frame))
         .route("/api/reader/{token}", post(reader_action))
         .with_state(Arc::new(Mutex::new(Some(app))));
     println!("http://127.0.0.1:{port}/");
@@ -469,7 +515,13 @@ async fn serve(input: Input, port: u16, assets: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> Result<()> {
+fn build(
+    input: Input,
+    output: &Path,
+    scope: &str,
+    assets: Option<PathBuf>,
+    include_mdx: bool,
+) -> Result<()> {
     ensure!(
         !input.worktree,
         "Static publication requires a committed target"
@@ -481,7 +533,7 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     ensure!(
-        !parent.starts_with(root) && !output.exists(),
+        !parent.starts_with(&root) && !output.exists(),
         "Use a new output directory outside the input project"
     );
     let temp = tempfile::tempdir_in(parent)?;
@@ -493,7 +545,37 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
         html.replacen("<html", "<html data-claristruct-static", 1),
     )?;
     fs::create_dir(temp.path().join("api"))?;
+    let artifacts = if include_mdx {
+        mdx::available(&root, &model)
+    } else {
+        Default::default()
+    };
+    if !artifacts.is_empty() {
+        ensure!(
+            scope == ".",
+            "Executable MDX export requires explicit --scope . because its dependency contents cannot be restricted to a subtree"
+        );
+        let mdx_dir = temp.path().join("mdx");
+        fs::create_dir(&mdx_dir)?;
+        fs::write(
+            mdx_dir.join("player.html"),
+            include_str!("../mdx-builder/player.html"),
+        )?;
+        for (path, sides) in &artifacts {
+            for (side, key) in sides {
+                let parent = mdx_dir.join(side);
+                fs::create_dir_all(&parent)?;
+                let html = fs::read_to_string(mdx::artifact(&root, &model, side, key)?)
+                    .with_context(|| format!("Cannot export {path}"))?;
+                serde_json::to_writer(
+                    fs::File::create(parent.join(format!("{key}.json")))?,
+                    &html,
+                )?;
+            }
+        }
+    }
     let data = View {
+        mdx: artifacts,
         token: "",
         repository: &model.title,
         model: &model,
@@ -622,12 +704,28 @@ async fn main() -> Result<()> {
             read_only: _,
             assets,
         } => serve(input, port, assets).await,
+        Command::Mdx {
+            project,
+            target,
+            builder,
+            dependencies,
+            project_config,
+            allow_build,
+        } => mdx::build(
+            &project,
+            &target,
+            &builder,
+            dependencies.as_deref(),
+            project_config.as_deref(),
+            allow_build,
+        ),
         Command::Build {
             input,
             output,
             scope,
             assets,
-        } => build(input, &output, &scope, assets),
+            include_mdx,
+        } => build(input, &output, &scope, assets, include_mdx),
         Command::Read {
             mut input,
             document,
@@ -670,12 +768,11 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     model
-                        .foci
+                        .files
                         .iter()
-                        .filter(|f| f.document.as_ref() == Some(path))
-                        .map(|f| f.markdown.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
+                        .find(|file| &file.path == path)
+                        .and_then(|file| file.after.as_deref().or(file.before.as_deref()))
+                        .unwrap_or_default()
                 );
             } else if label.is_some() {
                 println!(
