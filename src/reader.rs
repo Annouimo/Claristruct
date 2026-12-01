@@ -1,28 +1,20 @@
 use crate::{
-    git,
     knowledge::{self, Diagnostic, Focus, Range},
     project::{self, Version},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    path::{Path, PathBuf},
-};
-
-pub const BUDGET: usize = 690;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize)]
-pub struct Obligation {
+pub struct Change {
     pub id: String,
     pub path: String,
     pub side: &'static str,
     pub line: Option<usize>,
     pub text: String,
-    pub level: &'static str,
-    /// Position near this change in the target. Original line and identity stay independent.
+    /// Projected location for displaying deletions near their target context.
     pub target_anchor: Option<usize>,
 }
 
@@ -34,12 +26,19 @@ pub struct Model {
     pub fingerprint: String,
     pub foci: Vec<Focus>,
     pub files: Vec<DisplayFile>,
-    pub obligations: Vec<Obligation>,
+    pub changes: Vec<Change>,
     pub diagnostics: Vec<Diagnostic>,
     pub definitions: BTreeMap<String, Vec<knowledge::Definition>>,
     pub labels: BTreeMap<String, Range>,
+    pub base_labels: BTreeMap<String, Range>,
+    pub base_definitions: BTreeMap<String, Vec<knowledge::Definition>>,
+    pub base_imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    pub budget: usize,
+    pub base_selection: String,
+    pub target_selection: String,
+    pub base_strategy: &'static str,
+    pub refs: Vec<project::Reference>,
+    pub renames: Vec<(String, String)>,
     pub source_analysis: BTreeMap<String, BTreeMap<String, crate::analysis::FileAnalysis>>,
     pub context: BTreeMap<usize, Vec<crate::analysis::ContextFact>>,
     pub structure: BTreeMap<usize, StructureObservation>,
@@ -62,6 +61,8 @@ pub struct DisplayFile {
     pub after: Option<String>,
     pub identity: String,
     pub excluded: bool,
+    pub present_before: bool,
+    pub present_after: bool,
 }
 
 pub fn build(
@@ -112,6 +113,14 @@ pub fn build(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut knowledge = knowledge::analyze(&scoped_files, &config);
+    let old_files = old
+        .files
+        .iter()
+        .filter(|(path, _)| visible(path))
+        .map(|(path, file)| (path.clone(), file.clone()))
+        .collect();
+    let old_config = project::config(old).unwrap_or_default();
+    let old_knowledge = knowledge::analyze(&old_files, &old_config);
     knowledge.diagnostics.extend(diagnostics);
     let paths = old
         .files
@@ -120,7 +129,7 @@ pub fn build(
         .filter(|path| visible(path))
         .collect::<BTreeSet<_>>();
     let mut files = Vec::new();
-    let mut obligations = Vec::new();
+    let mut changes = Vec::new();
     for path in paths {
         let before = old.files.get(path);
         let after = target.files.get(path);
@@ -128,6 +137,8 @@ pub fn build(
         files.push(DisplayFile {
             path: path.clone(),
             excluded,
+            present_before: before.is_some(),
+            present_after: after.is_some(),
             before: before.and_then(|file| file.text.clone()),
             after: after.and_then(|file| file.text.clone()),
             identity: format!("{} → {}", identity(before), identity(after)),
@@ -148,11 +159,6 @@ pub fn build(
         let new_text = after.map(|file| file.text.as_deref()).unwrap_or(Some(""));
         let mut found = false;
         if let (Some(a), Some(b)) = (old_text, new_text) {
-            let mut unique = BTreeMap::<&str, usize>::new();
-            let lines = b.split_inclusive('\n').collect::<Vec<_>>();
-            for &line in &lines {
-                *unique.entry(line).or_default() += 1;
-            }
             let diff = TextDiff::from_lines(a, b);
             let mut next_target = 1;
             for item in diff.iter_all_changes() {
@@ -160,34 +166,20 @@ pub fn build(
                 if item.new_index().is_some() {
                     next_target = target_anchor + 1;
                 }
-                let (side, index, version) = match item.tag() {
-                    ChangeTag::Equal if newly_included => {
-                        ("target", item.new_index().unwrap(), after.unwrap())
-                    }
+                let (side, index) = match item.tag() {
+                    ChangeTag::Equal if newly_included => ("target", item.new_index().unwrap()),
                     ChangeTag::Equal => continue,
-                    ChangeTag::Insert => ("target", item.new_index().unwrap(), after.unwrap()),
-                    ChangeTag::Delete => ("base", item.old_index().unwrap(), before.unwrap()),
+                    ChangeTag::Insert => ("target", item.new_index().unwrap()),
+                    ChangeTag::Delete => ("base", item.old_index().unwrap()),
                 };
                 let value = item.value();
-                // Unique exact lines carry over across intermediate commits. Ambiguous lines require the same file bytes and position.
-                let anchor = if side == "target" && unique.get(value) == Some(&1) {
-                    let neighbors = (
-                        index.checked_sub(1).and_then(|i| lines.get(i)),
-                        value,
-                        lines.get(index + 1),
-                    );
-                    project::digest(&serde_json::to_vec(&neighbors)?)
-                } else {
-                    format!("{}:{index}", version.hash)
-                };
-                let id = id(path, side, &format!("{}:{anchor}", version.mode));
-                obligations.push(Obligation {
+                let id = id(path, side, &(index + 1).to_string());
+                changes.push(Change {
                     id,
                     path: path.clone(),
                     side,
                     line: Some(index + 1),
                     text: value.trim_end_matches(['\r', '\n']).into(),
-                    level: "ordinary",
                     target_anchor: Some(target_anchor),
                 });
                 found = true;
@@ -196,42 +188,115 @@ pub fn build(
         let mode_change = before.zip(after).is_some_and(|(a, b)| a.mode != b.mode);
         if !found || mode_change {
             let text = format!("{} → {}", identity(before), identity(after));
-            obligations.push(Obligation {
+            changes.push(Change {
                 id: id(path, "metadata", &text),
                 path: path.clone(),
                 side: "metadata",
                 line: None,
                 text,
-                level: "ordinary",
                 target_anchor: None,
             });
         }
     }
 
     for focus in &mut knowledge.foci {
-        focus.obligations = obligations
-            .iter_mut()
-            .filter(|obligation| {
-                obligation.side == "target"
-                    && obligation.line.is_some_and(|line| {
-                        focus.ranges.iter().any(|range| {
-                            range.path == obligation.path
-                                && range.start <= line
-                                && line <= range.end
-                        })
-                    })
+        focus.changes = changes
+            .iter()
+            .filter(|item| {
+                let line = if item.side == "base" {
+                    item.target_anchor
+                } else {
+                    item.line
+                };
+                let document = focus.document.as_deref() == Some(&item.path);
+                (document
+                    && item.side == "target"
+                    && line
+                        .zip(focus.document_range)
+                        .is_some_and(|(line, [start, end])| (start..=end).contains(&line)))
+                    || (!document
+                        && line.is_some_and(|line| {
+                            focus.ranges.iter().any(|range| {
+                                range.path == item.path && (range.start..=range.end).contains(&line)
+                            })
+                        }))
             })
-            .map(|obligation| {
-                obligation.level = "key";
-                obligation.id.clone()
-            })
+            .map(|item| item.id.clone())
             .collect();
-        focus.estimate = estimate(focus, &files, &knowledge.definitions, &obligations);
-        if config.design_feedback != Some(false) && focus.estimate > BUDGET {
-            knowledge.diagnostics.push(Diagnostic { level:"design",path:focus.document.clone().unwrap_or_default(),detail:format!("Estimated source height {} px exceeds {} px. Review the focus and necessary context",focus.estimate,BUDGET),focus:Some(focus.id) });
-        }
+    }
+    // Keep changed old Markdown blocks next to their target location. Parsing the
+    // complete old block preserves formulas, links and table structure.
+    let mut deleted = BTreeMap::<usize, Vec<Focus>>::new();
+    for focus in old_knowledge.foci {
+        let (Some(path), Some([start, end])) = (&focus.document, focus.document_range) else {
+            continue;
+        };
+        let removed = changes
+            .iter()
+            .filter(|item| {
+                item.side == "base"
+                    && &item.path == path
+                    && item.line.is_some_and(|line| (start..=end).contains(&line))
+            })
+            .collect::<Vec<_>>();
+        let Some(first) = removed.first() else {
+            continue;
+        };
+        let anchor = first.target_anchor.unwrap_or(1);
+        let insert = knowledge
+            .foci
+            .iter()
+            .position(|next| {
+                next.document.as_ref() == Some(path)
+                    && next.document_range.is_some_and(|[_, end]| anchor <= end)
+            })
+            .or_else(|| {
+                knowledge
+                    .foci
+                    .iter()
+                    .rposition(|next| next.document.as_ref() == Some(path))
+                    .map(|n| n + 1)
+            })
+            .unwrap_or(knowledge.foci.len());
+        let mut old = focus;
+        old.deleted = true;
+        old.changes = removed.iter().map(|item| item.id.clone()).collect();
+        deleted.entry(insert).or_default().push(old);
+    }
+    let mut foci = Vec::new();
+    for (index, focus) in knowledge.foci.drain(..).enumerate() {
+        foci.extend(deleted.remove(&index).into_iter().flatten());
+        foci.push(focus);
+    }
+    foci.extend(deleted.into_values().flatten());
+    let known = foci
+        .iter()
+        .flat_map(|focus| focus.changes.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let unlinked = changes
+        .iter()
+        .filter(|item| !known.contains(&item.id))
+        .collect::<Vec<_>>();
+    for group in crate::grouping::groups(&unlinked, &knowledge.definitions) {
+        let first = group[0];
+        foci.push(Focus {
+            id: 0,
+            title: first.path.clone(),
+            document: None,
+            markdown: String::new(),
+            ranges: crate::grouping::target_range(&group).into_iter().collect(),
+            changes: group.iter().map(|item| item.id.clone()).collect(),
+            document_range: None,
+            deleted: false,
+        });
+    }
+    for (id, focus) in foci.iter_mut().enumerate() {
+        focus.id = id;
+    }
+    knowledge.foci = foci;
+    for focus in knowledge.foci.iter().filter(|focus| !focus.deleted) {
         if config.design_feedback != Some(false)
-            && focus.obligations.len() > 0
+            && !focus.changes.is_empty()
             && focus.document.as_ref().is_some_and(|path| {
                 old.files
                     .get(path)
@@ -239,52 +304,18 @@ pub fn build(
                     .is_some_and(|(a, b)| a.hash == b.hash)
             })
         {
-            knowledge.diagnostics.push(Diagnostic { level:"design",path:focus.document.clone().unwrap(),detail:"Associated implementation changed. Check whether the unchanged lecture still describes it precisely".into(),focus:Some(focus.id) });
+            knowledge.diagnostics.push(Diagnostic { level:"design",path:focus.document.clone().unwrap(),
+                detail:"Associated implementation changed. Check whether the unchanged document still describes it precisely".into(),focus:Some(focus.id) });
         }
-    }
-    let ordinary = obligations
-        .iter()
-        .filter(|item| item.level == "ordinary")
-        .collect::<Vec<_>>();
-    for group in crate::grouping::groups(&ordinary, &knowledge.definitions) {
-        let first = group[0];
-        let ranges = crate::grouping::target_range(&group).into_iter().collect();
-        let markdown = first
-            .target_anchor
-            .and_then(|line| crate::grouping::owner(&first.path, line, &knowledge.definitions))
-            .and_then(|symbol| symbol.comment.clone())
-            .unwrap_or_default();
-        let kind = if first.side == "metadata" {
-            "文件变化"
-        } else if group.iter().all(|item| item.side == "base") {
-            "删除"
-        } else {
-            "变更"
-        };
-        let mut focus = Focus {
-            id: knowledge.foci.len(),
-            title: format!("{} · {kind}", first.path),
-            document: None,
-            markdown,
-            ranges,
-            obligations: group.iter().map(|item| item.id.clone()).collect(),
-            estimate: 0,
-        };
-        focus.estimate = estimate(&focus, &files, &knowledge.definitions, &obligations);
-        if config.design_feedback != Some(false) && focus.estimate > BUDGET {
-            knowledge.diagnostics.push(Diagnostic { level:"design", path:first.path.clone(), detail:format!("Estimated source height {} px exceeds {} px. Retain context and hand this focus to the reviewer",focus.estimate,BUDGET),focus:Some(focus.id) });
-        }
-        knowledge.foci.push(focus);
     }
     let covered = knowledge
         .foci
         .iter()
-        .flat_map(|focus| &focus.obligations)
+        .flat_map(|focus| &focus.changes)
         .collect::<BTreeSet<_>>();
     ensure!(
-        covered.len() == obligations.len()
-            && obligations.iter().all(|item| covered.contains(&item.id)),
-        "Internal review coverage mismatch. Refusing an incomplete review"
+        covered.len() == changes.len() && changes.iter().all(|item| covered.contains(&item.id)),
+        "Internal change coverage mismatch. Refusing to omit changes"
     );
     let work_record = if include_record {
         target.files.get(project::RECORD).and_then(|file| {
@@ -313,7 +344,7 @@ pub fn build(
     let context = knowledge
         .foci
         .iter()
-        .filter(|focus| !focus.ranges.is_empty())
+        .filter(|focus| !focus.deleted && !focus.ranges.is_empty())
         .map(|focus| {
             (
                 focus.id,
@@ -325,7 +356,7 @@ pub fn build(
     for focus in knowledge
         .foci
         .iter()
-        .filter(|focus| !focus.ranges.is_empty())
+        .filter(|focus| !focus.deleted && !focus.ranges.is_empty())
     {
         let files = focus
             .ranges
@@ -346,7 +377,7 @@ pub fn build(
             files: files.len(),
             directories: folders.len(),
             direct_import_candidates: direct_imports.len(),
-            changed_lines: focus.obligations.len(),
+            changed_lines: focus.changes.len(),
         };
         if config.design_feedback != Some(false)
             && observation.directories > 1
@@ -378,12 +409,19 @@ pub fn build(
         fingerprint: target.fingerprint(),
         foci: knowledge.foci,
         files,
-        obligations,
+        changes,
         diagnostics: knowledge.diagnostics,
         definitions: knowledge.definitions,
         labels: knowledge.labels,
+        base_labels: old_knowledge.labels,
+        base_definitions: old_knowledge.definitions,
+        base_imports: old_knowledge.imports,
         imports: knowledge.imports,
-        budget: BUDGET,
+        base_selection: String::new(),
+        target_selection: String::new(),
+        base_strategy: "",
+        refs: vec![],
+        renames: vec![],
         source_analysis,
         context,
         structure,
@@ -425,174 +463,88 @@ fn identity(file: Option<&project::File>) -> String {
     .unwrap_or_else(|| "absent".into())
 }
 
-fn estimate(
-    focus: &Focus,
-    files: &[DisplayFile],
-    definitions: &BTreeMap<String, Vec<knowledge::Definition>>,
-    obligations: &[Obligation],
-) -> usize {
-    let mut rows = BTreeSet::new();
-    let mut folders = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    for range in &focus.ranges {
-        let file = files.iter().find(|file| file.path == range.path);
-        if let Some(source) = file.and_then(|file| file.after.as_deref()) {
-            for line in range.start..=range.end {
-                rows.insert((&range.path, line));
-            }
-            if let Some(symbol) = definitions.get(&range.path).and_then(|symbols| {
-                symbols
-                    .iter()
-                    .filter(|s| s.start <= range.start && s.end >= range.end)
-                    .min_by_key(|s| s.end - s.start)
-            }) {
-                for line in symbol.start..symbol.start + symbol.signature.lines().count() {
-                    rows.insert((&range.path, line));
-                }
-            }
-            let _ = source;
-        }
-        paths.insert(&range.path);
-    }
-    for item in obligations
+pub fn text_diff(model: &Model, path: Option<&str>) -> String {
+    let changed = model
+        .changes
         .iter()
-        .filter(|item| item.side != "target" && focus.obligations.contains(&item.id))
-    {
-        paths.insert(&item.path);
-    }
-    for path in paths.iter() {
-        for (i, _) in path.match_indices('/') {
-            folders.insert(&path[..i]);
-        }
-    }
-    let collapsed = files
-        .iter()
-        .filter(|file| !paths.contains(&file.path))
-        .filter_map(|file| file.path.split('/').next())
-        .collect::<BTreeSet<_>>()
-        .len();
-    let mut wraps = 0;
-    for (path, line) in rows {
-        let length = files
-            .iter()
-            .find(|file| &file.path == path)
-            .and_then(|file| file.after.as_deref())
-            .and_then(|text| text.lines().nth(line - 1))
-            .map_or(0, |line| {
-                line.chars()
-                    .map(|c| if c.is_ascii() { 1 } else { 2 })
-                    .sum::<usize>()
-            });
-        wraps += length.div_ceil(77).max(1);
-    }
-    let old = obligations
-        .iter()
-        .filter(|item| item.side != "target" && focus.obligations.contains(&item.id))
-        .map(|item| item.text.chars().count().div_ceil(77).max(1))
-        .sum::<usize>();
-    44 + (collapsed + folders.len()) * 25 + paths.len() * 26 + (wraps + old) * 22 + paths.len() * 14
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Progress {
-    #[serde(default = "project::schema_one")]
-    schema: u32,
-    pub base: Option<String>,
-    pub accepted: BTreeSet<String>,
-}
-
-impl Default for Progress {
-    fn default() -> Self {
-        Self {
-            schema: 1,
-            base: None,
-            accepted: BTreeSet::new(),
-        }
-    }
-}
-pub fn progress_path(root: &Path) -> Result<PathBuf> {
-    Ok(project::git_dir(root)?.join("claristruct-progress.json"))
-}
-
-pub fn progress(root: &Path, base: &Option<String>) -> Result<Progress> {
-    let path = progress_path(root)?;
-    let mut progress: Progress = if project::regular(&path)? {
-        serde_json::from_slice(&fs::read(path)?).context(
-            "Temporary progress is damaged. Preserve the file and repair it before reviewing",
-        )?
-    } else {
-        Progress::default()
-    };
-    ensure!(
-        progress.schema == 1,
-        "Unsupported progress schema. Use a compatible version and preserve the file"
-    );
-    if &progress.base != base {
-        progress = Progress {
-            base: base.clone(),
-            ..Progress::default()
+        .map(|item| item.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut result = String::new();
+    for file in model.files.iter().filter(|file| {
+        changed.contains(file.path.as_str()) && path.is_none_or(|path| path == file.path)
+    }) {
+        let before = if file.present_before {
+            format!("a/{}", file.path)
+        } else {
+            "/dev/null".into()
         };
+        let after = if file.present_after {
+            format!("b/{}", file.path)
+        } else {
+            "/dev/null".into()
+        };
+        let original = file
+            .before
+            .as_deref()
+            .or((!file.present_before).then_some(""));
+        let current = file
+            .after
+            .as_deref()
+            .or((!file.present_after).then_some(""));
+        if let (Some(a), Some(b)) = (original, current) {
+            result.push_str(
+                &TextDiff::from_lines(a, b)
+                    .unified_diff()
+                    .header(&before, &after)
+                    .to_string(),
+            );
+        }
+        if original == current || original.is_none() || current.is_none() {
+            result.push_str(&format!("{:?}  {}\n", file.path, file.identity));
+        }
     }
-    Ok(progress)
+    result
 }
 
-pub struct Lock(PathBuf);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-pub fn lock(root: &Path) -> Result<Lock> {
-    let path = project::git_dir(root)?.join("claristruct-write.lock");
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .context("Cannot acquire Claristruct write lock. Close other writers; remove the lock only after verifying no writer is active")?;
-    Ok(Lock(path))
-}
-
-pub fn finalize(
-    root: &Path,
-    model: &Model,
-    progress: &Progress,
-    explicit_base: bool,
-) -> Result<String> {
-    let target = model
-        .target
-        .as_deref()
-        .context("A working snapshot cannot receive a formal review tag")?;
-    ensure!(
-        model.diagnostics.iter().all(|item| item.level != "error"),
-        "Resolve integrity errors before formal confirmation"
-    );
-    ensure!(
-        model
-            .obligations
+pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Result<String> {
+    if let (Some(base), Some(target)) = (&model.base, &model.target) {
+        let rename = path.and_then(|path| {
+            model
+                .renames
+                .iter()
+                .find(|(from, to)| path == from || path == to)
+        });
+        let paths = model
+            .changes
             .iter()
-            .all(|item| progress.accepted.contains(&item.id)),
-        "Unreviewed obligations remain"
-    );
-    if let Some(base) = &model.base {
-        ensure!(
-            git::git(root, &["merge-base", "--is-ancestor", base, target]).is_ok(),
-            "A formal review baseline must be an ancestor of the target"
-        );
-        ensure!(
-            project::trusted(root, base),
-            "The comparison base has no complete review tag. Open without --base to review from the first valid baseline"
-        );
+            .map(|item| item.path.as_str())
+            .filter(|item| {
+                path.is_none_or(|path| *item == path)
+                    || rename.is_some_and(|(from, to)| *item == from || *item == to)
+            })
+            .collect::<BTreeSet<_>>();
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        // Stay below platform argument limits. Exact snapshot diffs still cover
+        // larger sets and the worktree/empty-base cases without consulting live files.
+        if paths.iter().map(|path| path.len() + 3).sum::<usize>() < 20_000 {
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--color=never",
+                "--find-renames",
+                base.as_str(),
+                target.as_str(),
+                "--",
+            ];
+            args.extend(paths);
+            let patch = crate::git::git(root, &args)?;
+            if !patch.is_empty() {
+                return Ok(String::from_utf8_lossy(&patch).into());
+            }
+        }
     }
-    if !explicit_base {
-        ensure!(
-            project::baseline(root, target)? == model.base,
-            "The review baseline changed. Reopen the target"
-        );
-    }
-    let name = format!("{}{target}", project::TAG);
-    if !project::trusted(root, target) {
-        let zero = "0".repeat(target.len());
-        git::git(root, &["update-ref", "--no-deref", &name, target, &zero])?;
-    }
-    Ok(name.trim_start_matches("refs/tags/").into())
+    Ok(text_diff(model, path))
 }

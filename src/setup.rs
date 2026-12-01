@@ -1,4 +1,4 @@
-use crate::{frontend::Frontend, git, project, review};
+use crate::{frontend::Frontend, git, project};
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,8 @@ pub const USER_GUIDE: &str = include_str!("../guides/user.md");
 const BEGIN: &str = "<!-- claristruct-workflow -->";
 const END: &str = "<!-- /claristruct-workflow -->";
 const LEGACY: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nRun `claristruct read`, modify the project, then run `claristruct check` and `claristruct self-check`. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms the completed review in the local interface.\n<!-- /claristruct-workflow -->";
-const MANAGED: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nUse `claristruct guide --agent` for the installed version's offline workflow. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms a completed review.\n<!-- /claristruct-workflow -->";
+const LEGACY_GUIDE: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nUse `claristruct guide --agent` for the installed version's offline workflow. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms a completed review.\n<!-- /claristruct-workflow -->";
+const MANAGED: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nUse `claristruct guide --agent` for the installed version's offline workflow. Resolve integrity errors and hand unresolved design questions to the project maintainer. Engineering decisions and merge happen outside Claristruct.\n<!-- /claristruct-workflow -->";
 
 #[derive(Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -226,7 +227,7 @@ pub fn doctor(root: Option<&Path>, assets: Option<PathBuf>) -> Vec<Check> {
                     "Run check for specific configuration diagnostics",
                 );
                 add(
-                    "review-storage",
+                    "work-record-storage",
                     if writing { "info" } else { "warning" },
                     "Read-only permission and lock inspection".into(),
                     "Check project Git directory permissions and active writers",
@@ -320,7 +321,11 @@ pub fn plan(root: &Path, mode: &str, agent: bool) -> Result<Plan> {
     let state = match managed {
         None => "absent",
         Some((_, _, content)) if content.replace("\r\n", "\n") == MANAGED => "current",
-        Some((_, _, content)) if content.replace("\r\n", "\n") == LEGACY => "legacy",
+        Some((_, _, content))
+            if [LEGACY, LEGACY_GUIDE].contains(&content.replace("\r\n", "\n").as_str()) =>
+        {
+            "legacy"
+        }
         _ => "conflict",
     };
     if mode == "init" {
@@ -380,7 +385,7 @@ pub fn plan(root: &Path, mode: &str, agent: bool) -> Result<Plan> {
 }
 
 pub fn apply(root: &Path, mode: &str, agent: bool, approval: &str) -> Result<()> {
-    let _lock = review::lock(root)?;
+    let _lock = project::lock(root)?;
     let updated = plan(root, mode, agent)?;
     ensure!(
         updated.approval == approval,

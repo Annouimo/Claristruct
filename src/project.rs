@@ -15,7 +15,6 @@ use std::{
 pub const CONFIG: &str = "claristruct.toml";
 pub const IGNORE: &str = ".claristructignore";
 pub const RECORD: &str = ".claristruct/review.json";
-pub const TAG: &str = "refs/tags/claristruct/reviewed/";
 
 pub fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -66,7 +65,7 @@ impl Version {
         for entry in snapshot.entries.iter().filter(|e| e.kind != "directory") {
             ensure!(
                 entry.valid_path,
-                "Repository contains a non-UTF-8 path. Refusing a partial review"
+                "Repository contains a non-UTF-8 path. Refusing an incomplete comparison"
             );
             let bytes = if entry.kind == "submodule"
                 || entry.size.is_some_and(|size| size > git::MAX_BLOB)
@@ -245,52 +244,42 @@ pub fn git_dir(root: &Path) -> Result<PathBuf> {
     .canonicalize()?)
 }
 
-pub fn trusted(root: &Path, commit: &str) -> bool {
-    let reference = format!("{TAG}{commit}");
-    git::git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{reference}^{{commit}}"),
-        ],
-    )
-    .is_ok_and(|value| value.strip_suffix(b"\n") == Some(commit.as_bytes()))
+pub fn baseline(root: &Path, target: &str) -> Result<Option<String>> {
+    for reference in ["refs/heads/main", "refs/remotes/origin/main"] {
+        if git::git(root, &["show-ref", "--verify", "--quiet", reference]).is_ok() {
+            return Ok(git::git(root, &["merge-base", reference, target])
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out).trim().to_owned()));
+        }
+    }
+    Ok(None)
 }
 
-pub fn baseline(root: &Path, target: &str) -> Result<Option<String>> {
+pub fn references(root: &Path) -> Result<Vec<Reference>> {
     let output = git::git(
         root,
-        &[
-            "for-each-ref",
-            "--merged",
-            target,
-            "--format=%(refname)",
-            TAG,
-        ],
-    )?;
-    let refs = String::from_utf8(output)?;
-    let candidates = refs
+        &["log", "-100", "--all", "HEAD", "--format=%H%x1f%s%x1f%D"],
+    )
+    .or_else(|_| git::git(root, &["log", "-100", "--all", "--format=%H%x1f%s%x1f%D"]))?;
+    Ok(String::from_utf8_lossy(&output)
         .lines()
-        .filter_map(|name| name.strip_prefix(TAG))
-        .filter(|commit| is_commit_id(commit) && trusted(root, commit))
-        .collect::<Vec<_>>();
-    let latest = candidates
-        .iter()
-        .copied()
-        .filter(|candidate| {
-            !candidates.iter().any(|other| {
-                candidate != other
-                    && git::git(root, &["merge-base", "--is-ancestor", candidate, other]).is_ok()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\x1f');
+            let id = fields.next()?;
+            is_commit_id(id).then_some(Reference {
+                id: id.into(),
+                subject: fields.next().unwrap_or_default().into(),
+                names: fields.next().unwrap_or_default().into(),
             })
         })
-        .collect::<Vec<_>>();
-    ensure!(
-        latest.len() <= 1,
-        "Multiple incomparable review tags. Select --base explicitly"
-    );
-    Ok(latest.first().map(|commit| (*commit).to_owned()))
+        .collect())
+}
+
+#[derive(Serialize)]
+pub struct Reference {
+    id: String,
+    subject: String,
+    names: String,
 }
 
 pub fn is_commit_id(commit: &str) -> bool {
@@ -347,4 +336,20 @@ pub fn scope(version: &Version) -> Result<impl Fn(&str) -> bool + use<>> {
             .chain([(path, false)])
             .all(|(prefix, directory)| !matcher.matched(prefix, directory).is_ignore())
     })
+}
+
+pub struct WriteLock(PathBuf);
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+pub fn lock(root: &Path) -> Result<WriteLock> {
+    let path = git_dir(root)?.join("claristruct-write.lock");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .context("Cannot acquire the project write lock. Close other writers before retrying")?;
+    Ok(WriteLock(path))
 }

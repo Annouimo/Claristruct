@@ -1,11 +1,11 @@
 # Claristruct agent guide
 
-Run `claristruct doctor` first. `doctor --project PATH --json` adds a repository check; errors produce a nonzero status, while optional capabilities can report warnings. It never records work.
+1. Run `claristruct doctor --project PATH`. Use `init --project PATH --preview --agents` to inspect an optional setup. Only apply setup with the repository owner's authorization.
+2. Use `claristruct read --project PATH` for the overview. Select `--document docs/design.md`, `--label 'src/module.py#contract'`, or `--changes` to inspect one view. Add `--json` for structured output. Change entries identify the path, the base/target/metadata side, the original line number, and the projected target anchor.
+3. The default target is the effective worktree, including non-ignored new files. Use `--target HEAD` or a commit for history, `--base REV` for an explicit baseline, or `--base empty` for the initial tree. The default baseline is main's Git merge-base when available.
+4. Modify only the authorized project scope, then run `claristruct check --project PATH --json`. Exit 1 denotes an error, including integrity errors. A design finding is a question for engineering judgment. An unknown finding marks a limit of analysis.
+5. Run `claristruct self-check --project PATH` for context-specific questions. To save answers, pass `--submit` and supply a JSON object on standard input with the unchanged `fingerprint` and `task_set` plus `responses`. Use each task's `id` as the response key and `{"response":"reasoned answer","handoff":true}` as the value. A changed snapshot or task set requires a fresh report.
+6. `read`, `check`, and `self-check` queries are read-only by default. Use `--record` explicitly to save a work record. Submitting answers also writes the optional schema-1 record at the legacy path `.claristruct/review.json`. Keep private paths and reports local. Static publication omits the work record.
+7. Discuss tradeoffs with the maintainer outside Claristruct. Follow the project's normal commit and merge process.
 
-1. Use `claristruct read --project PATH` for the current worktree. Use `--document PATH`, `--label 'src/kernel.py#update'`, or `--changes` for focused context. Add `--json` for structured output, or `--target REF` for a committed snapshot.
-2. Change the authorized project files. Use `claristruct check --project PATH --json` for an array of diagnostics with `level`, `path`, `detail` and optional `focus`. An integrity error produces a nonzero status. Design warnings require judgment; preserve and explain unresolved issues.
-3. Run `claristruct self-check --project PATH`. Its JSON contains `fingerprint`, `task_set` and `tasks` with an `id` and question. Send the exact fingerprint and task_set plus `responses`, a mapping from each task ID to `{"response":"reason","handoff":true}`, to `claristruct self-check --project PATH --submit < answers.json`. Dismiss stale inputs by generating fresh tasks after a project change. For an issue resolved without human judgment, use `"handoff":false`.
-4. Read and check normally update `.claristruct/review.json`; use `--no-record` for read-only inspection. The record is itself reviewable. It is evidence supplied by the agent, not a human approval.
-5. Commit when authorized. Leave formal review to the human in the local app. Review acknowledgements and Git Tags are never created by `check` or `self-check`.
-
-Use `claristruct --help` and per-command `--help` for the installed interface. Keep host repository paths and private records local. Use `init --preview` to inspect planned setup; installation does not grant authority to change project files.
+Run `claristruct --help` and individual commands with `--help` for the installed version's interface.

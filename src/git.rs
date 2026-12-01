@@ -58,6 +58,42 @@ pub fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Git detects renames between committed trees. Working snapshots retain their
+/// actual removed and added paths without guessing a rename.
+pub fn renames(root: &Path, base: &str, target: &str) -> Result<Vec<(String, String)>> {
+    let output = git(
+        root,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            target,
+            "--",
+        ],
+    )?;
+    let mut fields = output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let mut result = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields.next().context("Incomplete Git name-status output")?;
+        if status.starts_with(b"R") || status.starts_with(b"C") {
+            let next = fields.next().context("Incomplete Git rename output")?;
+            if status.starts_with(b"R") {
+                result.push((
+                    std::str::from_utf8(path)?.into(),
+                    std::str::from_utf8(next)?.into(),
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
 impl Snapshot {
     pub fn open(path: &Path, reference: &str) -> Result<Self> {
         let root_bytes = git(

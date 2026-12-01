@@ -1,6 +1,6 @@
 use crate::{
     knowledge::{Definition, Range},
-    review::Obligation,
+    reader::Change,
 };
 use std::collections::BTreeMap;
 
@@ -16,12 +16,9 @@ pub fn owner<'a>(path: &str, line: usize, definitions: &'a Definitions) -> Optio
         .min_by_key(|item| item.end - item.start)
 }
 
-pub fn groups<'a>(
-    ordinary: &[&'a Obligation],
-    definitions: &Definitions,
-) -> Vec<Vec<&'a Obligation>> {
-    let mut groups: Vec<Vec<&Obligation>> = Vec::new();
-    for &item in ordinary {
+pub fn groups<'a>(unlinked: &[&'a Change], definitions: &Definitions) -> Vec<Vec<&'a Change>> {
+    let mut groups: Vec<Vec<&Change>> = Vec::new();
+    for &item in unlinked {
         if let Some(group) = groups
             .last_mut()
             .filter(|group| can_join(group, item, definitions))
@@ -34,7 +31,7 @@ pub fn groups<'a>(
     groups
 }
 
-fn can_join(group: &[&Obligation], next: &Obligation, definitions: &Definitions) -> bool {
+fn can_join(group: &[&Change], next: &Change, definitions: &Definitions) -> bool {
     let first = group[0];
     let previous = group[group.len() - 1];
     if first.path != next.path {
@@ -66,7 +63,7 @@ fn can_join(group: &[&Obligation], next: &Obligation, definitions: &Definitions)
     line == end || boundary(end) == boundary(line)
 }
 
-pub fn target_range(group: &[&Obligation]) -> Option<Range> {
+pub fn target_range(group: &[&Change]) -> Option<Range> {
     let mut target = group.iter().filter(|item| item.side == "target");
     let first = target.next()?;
     Some(Range {
@@ -79,14 +76,13 @@ pub fn target_range(group: &[&Obligation]) -> Option<Range> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn obligation(n: usize, anchor: usize, side: &'static str) -> Obligation {
-        Obligation {
+    fn change(n: usize, anchor: usize, side: &'static str) -> Change {
+        Change {
             id: format!("{side}{n}"),
             path: "module.py".into(),
             side,
             line: Some(n),
             text: String::new(),
-            level: "ordinary",
             target_anchor: Some(anchor),
         }
     }
@@ -94,10 +90,10 @@ mod tests {
     #[test]
     fn joins_mixed_and_nearby_hunks_without_crossing_method_boundaries() {
         let changes = [
-            obligation(2, 2, "base"),
-            obligation(2, 2, "target"),
-            obligation(5, 5, "target"),
-            obligation(7, 7, "target"),
+            change(2, 2, "base"),
+            change(2, 2, "target"),
+            change(5, 5, "target"),
+            change(7, 7, "target"),
         ];
         let definitions = BTreeMap::from([(
             "module.py".into(),
@@ -130,10 +126,8 @@ mod tests {
 
     #[test]
     fn keeps_a_long_contiguous_edit_intact_but_splits_at_a_gap() {
-        let mut changes = (1..=35)
-            .map(|n| obligation(n, n, "target"))
-            .collect::<Vec<_>>();
-        changes.push(obligation(38, 38, "target"));
+        let mut changes = (1..=35).map(|n| change(n, n, "target")).collect::<Vec<_>>();
+        changes.push(change(38, 38, "target"));
         let all = changes.iter().collect::<Vec<_>>();
         assert_eq!(
             groups(&all, &Definitions::new())

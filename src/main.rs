@@ -8,7 +8,7 @@ mod knowledge;
 mod launcher;
 mod project;
 mod python;
-mod review;
+mod reader;
 mod setup;
 
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,7 @@ use axum::{
 };
 use clap::{Args, Parser, Subcommand};
 use project::Version;
-use review::Model;
+use reader::Model;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -33,7 +33,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Read engineering knowledge and review Git changes")]
+#[command(version, about = "Read engineering knowledge and compare Git versions")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -123,7 +123,10 @@ enum Command {
         changes: bool,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        /// Save an optional Agent work record in the project.
+        #[arg(long, conflicts_with = "no_record")]
+        record: bool,
+        #[arg(long, hide = true)]
         no_record: bool,
     },
     Check {
@@ -131,7 +134,10 @@ enum Command {
         input: Input,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        /// Save an optional Agent work record in the project.
+        #[arg(long, conflicts_with = "no_record")]
+        record: bool,
+        #[arg(long, hide = true)]
         no_record: bool,
     },
     SelfCheck {
@@ -139,7 +145,10 @@ enum Command {
         input: Input,
         #[arg(long)]
         submit: bool,
-        #[arg(long)]
+        /// Save an optional Agent work record in the project.
+        #[arg(long, conflicts_with = "no_record")]
+        record: bool,
+        #[arg(long, hide = true)]
         no_record: bool,
     },
     Status {
@@ -151,7 +160,7 @@ enum Command {
         input: Input,
         #[arg(long, default_value_t = 4173)]
         port: u16,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         read_only: bool,
         #[arg(long)]
         assets: Option<PathBuf>,
@@ -177,19 +186,42 @@ fn load_with_record(
     publishing: Option<&str>,
     include_record: bool,
 ) -> Result<(PathBuf, Model)> {
-    let head = git::Snapshot::open(&input.project, input.target.as_deref().unwrap_or("HEAD"))?;
-    let root = head.root.clone();
-    let baseline = if let Some(reference) = &input.base {
-        Some(reference.clone())
-    } else if publishing.is_none() {
-        project::baseline(&root, &head.commit)?
-    } else {
-        None
+    let target_ref = input
+        .target
+        .as_deref()
+        .unwrap_or(if input.worktree || publishing.is_none() {
+            "worktree"
+        } else {
+            "HEAD"
+        });
+    ensure!(
+        publishing.is_none() || target_ref != "worktree",
+        "Static build requires a committed target"
+    );
+    let committed = (target_ref != "worktree")
+        .then(|| git::Snapshot::open(&input.project, target_ref))
+        .transpose()?;
+    let root = match &committed {
+        Some(snapshot) => snapshot.root.clone(),
+        None => project::git_root(&input.project)?,
     };
-    let target = if input.worktree {
-        Version::working(&root)?
-    } else {
-        Version::committed(head)?
+    let (baseline, base_strategy) = match input.base.as_deref() {
+        Some("empty") => (None, "explicit-empty"),
+        Some(reference) => (Some(reference.to_owned()), "explicit"),
+        None if publishing.is_some() => (None, "publication-empty"),
+        None => {
+            let tip = committed
+                .as_ref()
+                .map_or("HEAD", |snapshot| snapshot.commit.as_str());
+            match project::baseline(&root, tip)? {
+                Some(commit) => (Some(commit), "main-merge-base"),
+                None => (None, "no-main-merge-base"),
+            }
+        }
+    };
+    let target = match committed {
+        Some(snapshot) => Version::committed(snapshot)?,
+        None => Version::working(&root)?,
     };
     if let Some(scope) = publishing {
         ensure!(
@@ -213,7 +245,28 @@ fn load_with_record(
     let baseline = baseline
         .map(|reference| git::Snapshot::open(&root, &reference).and_then(Version::committed))
         .transpose()?;
-    let model = review::build(baseline.as_ref(), &target, include_record, publishing)?;
+    let mut model = reader::build(baseline.as_ref(), &target, include_record, publishing)?;
+    model.base_selection = input.base.clone().unwrap_or_else(|| {
+        if publishing.is_some() {
+            "empty".into()
+        } else {
+            "auto".into()
+        }
+    });
+    model.target_selection = target_ref.into();
+    model.base_strategy = base_strategy;
+    if let (Some(base), Some(target)) = (&model.base, &model.target) {
+        model.renames = git::renames(&root, base, target)?
+            .into_iter()
+            .filter(|(from, to)| {
+                model.files.iter().any(|f| &f.path == from && !f.excluded)
+                    && model.files.iter().any(|f| &f.path == to && !f.excluded)
+            })
+            .collect();
+    }
+    if publishing.is_none() {
+        model.refs = project::references(&root)?;
+    }
     Ok((root, model))
 }
 
@@ -222,8 +275,6 @@ struct App {
     root: PathBuf,
     token: String,
     model: Model,
-    writable: bool,
-    tag: Option<String>,
     changed: bool,
 }
 type Shared = Arc<Mutex<Option<App>>>;
@@ -232,80 +283,47 @@ type ApiError = (StatusCode, String);
 #[derive(Serialize)]
 struct View<'a> {
     token: &'a str,
+    repository: &'a str,
     model: &'a Model,
-    accepted: Vec<String>,
-    writable: bool,
-    tag: Option<&'a str>,
-    base_trusted: bool,
     static_site: bool,
     changed: bool,
     tool_version: &'static str,
 }
 
 impl App {
-    fn open(input: Input, readonly: bool) -> Result<Self> {
+    fn open(input: Input) -> Result<Self> {
         let (root, model) = load(&input, None)?;
-        let tag = model
-            .target
-            .as_deref()
-            .filter(|target| project::trusted(&root, target))
-            .map(|target| format!("claristruct/reviewed/{target}"));
         Ok(Self {
             input,
             root,
             model,
             token: nonce()?,
-            writable: !readonly,
-            tag,
             changed: false,
         })
     }
 
     fn has_changed(&self) -> Result<bool> {
-        if self.input.worktree {
-            let current = Version::working(&self.root)?;
-            let record = current
-                .files
-                .get(project::RECORD)
-                .and_then(|file| file.text.as_deref())
-                .map(evidence::parse)
-                .transpose()?
-                .map(serde_json::to_value)
-                .transpose()?;
-            return Ok(
-                current.fingerprint() != self.model.fingerprint || record != self.model.work_record
-            );
-        }
-        let reference = self.input.target.as_deref().unwrap_or("HEAD");
-        let head = git::Snapshot::open(&self.root, reference)?;
-        Ok(Some(head.commit.as_str()) != self.model.target.as_deref())
+        let (_, model) = load(&self.input, None)?;
+        Ok(model.base != self.model.base
+            || model.target != self.model.target
+            || model.fingerprint != self.model.fingerprint
+            || model.work_record != self.model.work_record)
     }
 
-    fn view(&self) -> Result<Response> {
-        let progress = review::progress(&self.root, &self.model.base)?;
-        let base_trusted = self
-            .model
-            .base
-            .as_ref()
-            .is_none_or(|base| project::trusted(&self.root, base));
-        Ok(Json(View {
+    fn view(&self) -> Response {
+        Json(View {
             token: &self.token,
+            repository: self
+                .root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Git repository"),
             model: &self.model,
-            accepted: self
-                .model
-                .obligations
-                .iter()
-                .filter(|item| progress.accepted.contains(&item.id))
-                .map(|item| item.id.clone())
-                .collect(),
-            writable: self.writable && !self.changed,
-            tag: self.tag.as_deref(),
-            base_trusted,
             static_site: false,
             changed: self.changed,
             tool_version: env!("CARGO_PKG_VERSION"),
         })
-        .into_response())
+        .into_response()
     }
 }
 
@@ -333,102 +351,59 @@ async fn work<T: Send + 'static>(
     .map_err(error)?
 }
 
-async fn review_view(State(app): State<Shared>) -> Result<Response, ApiError> {
-    work(app, |app| app.view()).await
+async fn reader_view(State(app): State<Shared>) -> Result<Response, ApiError> {
+    work(app, |app| Ok(app.view())).await
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Action {
-    Mark {
-        ids: Vec<String>,
-        accepted: bool,
-    },
-    Finish {
-        commit: String,
-    },
     Inspect,
     Refresh,
-    Open {
-        target: String,
-        #[serde(default)]
-        worktree: bool,
-    },
+    Compare { base: String, target: String },
+    Diff { path: Option<String> },
 }
 
-async fn review_action(
+async fn reader_action(
     State(app): State<Shared>,
     RoutePath(token): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<Response, ApiError> {
     work(app, move |app| {
-        ensure!(token == app.token, "Stale review snapshot. Reload the page");
-        if matches!(action, Action::Inspect) {
-            app.changed = app.has_changed()?;
-            return app.view();
-        }
-        if let Action::Open { target, worktree } = &action {
-            ensure!(
-                target.len() <= 160 && (!target.trim().is_empty() || *worktree),
-                "Enter a target ref or select worktree"
-            );
-            let mut input = app.input.clone();
-            input.worktree = *worktree;
-            input.target = (!worktree).then_some(target.clone());
-            *app = App::open(input, !app.writable)?;
-            return app.view();
-        }
-        if matches!(action, Action::Refresh) {
-            *app = App::open(app.input.clone(), !app.writable)?;
-            return app.view();
-        }
-        ensure!(
-            app.writable && app.tag.is_none() && !app.changed,
-            "This review session is read-only. Refresh the snapshot before confirming"
-        );
-        let _lock = review::lock(&app.root)?;
-        if app.input.worktree {
-            ensure!(
-                !app.has_changed()?,
-                "Working snapshot changed. Refresh before confirming"
-            );
-        }
-        let mut progress = review::progress(&app.root, &app.model.base)?;
+        ensure!(token == app.token, "Comparison changed. Reload the page");
         match action {
-            Action::Mark { ids, accepted } => {
+            Action::Inspect => app.changed = app.has_changed()?,
+            Action::Refresh => *app = App::open(app.input.clone())?,
+            Action::Compare { base, target } => {
                 ensure!(
-                    !ids.is_empty()
-                        && ids.iter().all(|id| app
-                            .model
-                            .obligations
+                    base.len() <= 256
+                        && target.len() <= 256
+                        && !base.trim().is_empty()
+                        && !target.trim().is_empty(),
+                    "Enter valid comparison references"
+                );
+                let mut input = app.input.clone();
+                input.base = (base != "auto").then_some(base);
+                input.worktree = target == "worktree";
+                input.target = (!input.worktree).then_some(target);
+                *app = App::open(input)?;
+            }
+            Action::Diff { path } => {
+                if let Some(path) = path.as_deref() {
+                    ensure!(
+                        app.model
+                            .files
                             .iter()
-                            .any(|item| item.id == *id)),
-                    "Unknown review obligation"
-                );
-                for id in ids {
-                    if accepted {
-                        progress.accepted.insert(id);
-                    } else {
-                        progress.accepted.remove(&id);
-                    }
+                            .any(|file| file.path == path && !file.excluded),
+                        "Unknown path"
+                    );
                 }
-                project::atomic_json(&review::progress_path(&app.root)?, &progress)?;
-            }
-            Action::Finish { commit } => {
-                ensure!(
-                    app.model.target.as_deref() == Some(&commit),
-                    "Formal review must name the current committed target"
+                return Ok(
+                    Json(reader::raw_diff(&app.root, &app.model, path.as_deref())?).into_response(),
                 );
-                app.tag = Some(review::finalize(
-                    &app.root,
-                    &app.model,
-                    &progress,
-                    app.input.base.is_some(),
-                )?);
             }
-            Action::Open { .. } | Action::Inspect | Action::Refresh => unreachable!(),
         }
-        app.view()
+        Ok(app.view())
     })
     .await
 }
@@ -469,8 +444,8 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
     response
 }
 
-async fn serve(input: Input, port: u16, readonly: bool, assets: Option<PathBuf>) -> Result<()> {
-    let app = App::open(input, readonly)?;
+async fn serve(input: Input, port: u16, assets: Option<PathBuf>) -> Result<()> {
+    let app = App::open(input)?;
     let ui = frontend::Frontend::open(assets)?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
@@ -479,8 +454,8 @@ async fn serve(input: Input, port: u16, readonly: bool, assets: Option<PathBuf>)
         })?;
     let port = listener.local_addr()?.port();
     let routes = Router::new()
-        .route("/api/review.json", get(review_view))
-        .route("/api/review/{token}", post(review_action))
+        .route("/api/reader.json", get(reader_view))
+        .route("/api/reader/{token}", post(reader_action))
         .with_state(Arc::new(Mutex::new(Some(app))));
     println!("http://127.0.0.1:{port}/");
     axum::serve(
@@ -520,19 +495,26 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
     fs::create_dir(temp.path().join("api"))?;
     let data = View {
         token: "",
+        repository: &model.title,
         model: &model,
-        accepted: vec![],
-        writable: false,
-        tag: None,
-        base_trusted: false,
         static_site: true,
         changed: false,
         tool_version: env!("CARGO_PKG_VERSION"),
     };
     serde_json::to_writer(
-        fs::File::create(temp.path().join("api/review.json"))?,
+        fs::File::create(temp.path().join("api/reader.json"))?,
         &data,
     )?;
+    let mut diffs = std::collections::BTreeMap::new();
+    for path in model
+        .changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        diffs.insert(path, reader::text_diff(&model, Some(path)));
+    }
+    serde_json::to_writer(fs::File::create(temp.path().join("api/diff.json"))?, &diffs)?;
     fs::rename(temp.path(), output)?;
     Ok(())
 }
@@ -637,9 +619,9 @@ async fn main() -> Result<()> {
         Command::Serve {
             input,
             port,
-            read_only,
+            read_only: _,
             assets,
-        } => serve(input, port, read_only, assets).await,
+        } => serve(input, port, assets).await,
         Command::Build {
             input,
             output,
@@ -652,7 +634,8 @@ async fn main() -> Result<()> {
             label,
             changes,
             json,
-            no_record,
+            record,
+            no_record: _,
         } => {
             input.worktree |= input.target.is_none();
             let (root, model) = load(&input, None)?;
@@ -677,9 +660,9 @@ async fn main() -> Result<()> {
                 ensure!(!foci.is_empty(), "Unknown document");
                 serde_json::to_value(foci)?
             } else if changes {
-                serde_json::to_value(&model.obligations)?
+                serde_json::to_value(&model.changes)?
             } else {
-                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"documents":model.foci.iter().filter_map(|focus| focus.document.as_ref()).collect::<std::collections::BTreeSet<_>>(),"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"pending_obligations":model.obligations.len(),"diagnostics":model.diagnostics})
+                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"documents":model.foci.iter().filter_map(|focus| focus.document.as_ref()).collect::<std::collections::BTreeSet<_>>(),"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"diagnostics":model.diagnostics})
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
@@ -700,7 +683,7 @@ async fn main() -> Result<()> {
                     result["source"].as_str().unwrap_or_default()
                 );
             } else if changes {
-                for item in &model.obligations {
+                for item in &model.changes {
                     println!(
                         "- {} {} {}: `{}`",
                         item.path,
@@ -713,7 +696,7 @@ async fn main() -> Result<()> {
                 println!(
                     "# {}\n\nBaseline: {}\n\nTarget: {}",
                     model.title,
-                    model.base.as_deref().unwrap_or("first review"),
+                    model.base.as_deref().unwrap_or("empty tree"),
                     model.target.as_deref().unwrap_or("worktree")
                 );
                 for name in result["documents"]
@@ -725,7 +708,7 @@ async fn main() -> Result<()> {
                     println!("- {name}");
                 }
             }
-            if !no_record {
+            if record {
                 evidence::record(
                     &root,
                     &model,
@@ -742,7 +725,8 @@ async fn main() -> Result<()> {
         Command::Check {
             mut input,
             json,
-            no_record,
+            record,
+            no_record: _,
         } => {
             input.worktree |= input.target.is_none();
             let (root, model) = load(&input, None)?;
@@ -753,7 +737,7 @@ async fn main() -> Result<()> {
                     println!("{} {} · {}", item.level, item.path, item.detail);
                 }
             }
-            if !no_record {
+            if record {
                 evidence::record(&root, &model, "check", "project", None)?;
             }
             ensure!(
@@ -765,6 +749,7 @@ async fn main() -> Result<()> {
         Command::SelfCheck {
             mut input,
             submit,
+            record,
             no_record,
         } => {
             input.worktree |= input.target.is_none();
@@ -786,25 +771,20 @@ async fn main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&evidence::tasks(&model))?
                 );
-                if !no_record {
+                if record {
                     evidence::record(&root, &model, "self-check", "tasks", None)?;
                 }
             }
             Ok(())
         }
         Command::Status { input } => {
-            let (root, model) = load(&input, None)?;
-            let progress = review::progress(&root, &model.base)?;
-            let pending = model
-                .obligations
-                .iter()
-                .filter(|item| !progress.accepted.contains(&item.id))
-                .count();
+            let (_, model) = load(&input, None)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"base":model.base,"target":model.target,"fingerprint":model.fingerprint,"pending":pending,"target_reviewed":model.target.as_deref().is_some_and(|target| project::trusted(&root,target)),"work_record":model.work_record})
-                )?
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "base":model.base, "target":model.target, "base_strategy":model.base_strategy,
+                    "fingerprint":model.fingerprint, "change_count":model.changes.len(), "work_record":model.work_record
+                }))?
             );
             Ok(())
         }

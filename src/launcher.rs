@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, App, Input, Shared, error, frontend::Frontend, guard, nonce, project, review_action,
-    review_view, setup,
+    ApiError, App, Input, Shared, error, frontend::Frontend, guard, nonce, project, reader_action,
+    reader_view, setup,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 #[derive(Clone)]
 struct Launcher {
-    review: Shared,
+    reader: Shared,
     token: Arc<Mutex<String>>,
     exit: watch::Sender<bool>,
     assets: Option<PathBuf>,
@@ -36,9 +36,9 @@ struct Home {
 impl Launcher {
     fn home(&self, token: String) -> Result<Home> {
         let active = self
-            .review
+            .reader
             .lock()
-            .map_err(|_| anyhow::anyhow!("Review session is unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("Reading session is unavailable"))?;
         let (recent, warning) = match setup::preferences() {
             Ok(settings) => (settings.recent, None),
             Err(error) => (vec![], Some(error.to_string())),
@@ -101,9 +101,9 @@ async fn action(
             "Stale launcher session. Reload the homepage"
         );
         let current = || -> Result<PathBuf> {
-            app.review
+            app.reader
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Review session is unavailable"))?
+                .map_err(|_| anyhow::anyhow!("Reading session is unavailable"))?
                 .as_ref()
                 .map(|project| project.root.clone())
                 .context("Open a repository first")
@@ -115,19 +115,16 @@ async fn action(
                     "Enter an absolute path to the repository"
                 );
                 let root = project::git_root(&path)?;
-                let review = App::open(
-                    Input {
-                        project: root.clone(),
-                        base: None,
-                        target: None,
-                        worktree: false,
-                    },
-                    false,
-                )?;
+                let reader = App::open(Input {
+                    project: root.clone(),
+                    base: None,
+                    target: None,
+                    worktree: true,
+                })?;
                 let warning = setup::remember(&root, true).err().map(|e| e.to_string());
-                *app.review
+                *app.reader
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Review session is unavailable"))? = Some(review);
+                    .map_err(|_| anyhow::anyhow!("Reading session is unavailable"))? = Some(reader);
                 *lease = nonce()?;
                 let mut home = app.home(lease.clone())?;
                 if warning.is_some() {
@@ -184,9 +181,9 @@ pub async fn run(port: Option<u16>, no_browser: bool, assets: Option<PathBuf>) -
         })?;
     let port = listener.local_addr()?.port();
     let (exit, mut shutdown) = watch::channel(false);
-    let review: Shared = Arc::new(Mutex::new(None));
+    let reader: Shared = Arc::new(Mutex::new(None));
     let app = Launcher {
-        review: review.clone(),
+        reader: reader.clone(),
         token: Arc::new(Mutex::new(nonce()?)),
         exit,
         assets,
@@ -195,10 +192,10 @@ pub async fn run(port: Option<u16>, no_browser: bool, assets: Option<PathBuf>) -
         .route("/api/launcher.json", get(home))
         .route("/api/launcher/{token}", post(action))
         .with_state(app);
-    let review_routes = Router::new()
-        .route("/api/review.json", get(review_view))
-        .route("/api/review/{token}", post(review_action))
-        .with_state(review);
+    let reader_routes = Router::new()
+        .route("/api/reader.json", get(reader_view))
+        .route("/api/reader/{token}", post(reader_action))
+        .with_state(reader);
     let url = format!("http://127.0.0.1:{port}/");
     println!("{url}");
     if preferences.browser && !no_browser {
@@ -211,7 +208,7 @@ pub async fn run(port: Option<u16>, no_browser: bool, assets: Option<PathBuf>) -
     }
     axum::serve(
         listener,
-        ui.serve(launch_routes.merge(review_routes))
+        ui.serve(launch_routes.merge(reader_routes))
             .layer(axum::middleware::from_fn(move |request, next| {
                 guard(request, next, port)
             })),

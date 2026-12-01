@@ -23,8 +23,9 @@ pub struct Focus {
     pub document: Option<String>,
     pub markdown: String,
     pub ranges: Vec<Range>,
-    pub obligations: Vec<String>,
-    pub estimate: usize,
+    pub changes: Vec<String>,
+    pub document_range: Option<[usize; 2]>,
+    pub deleted: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -121,7 +122,7 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
             _ => result.diagnostics.push(warning(
                 "unknown",
                 &file.path,
-                "Python parsing is incomplete. Text review remains available",
+                "Python parsing is incomplete. Source text remains available",
             )),
         }
     }
@@ -165,7 +166,7 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
             .filter_map(|span| text.get(span))
             .collect::<Vec<_>>()
             .join("\n");
-        for (block, mut title) in markdown_blocks(text, &path) {
+        for (block, mut title, start) in markdown_blocks(text, &path) {
             let source = if references.is_empty() {
                 block.to_owned()
             } else {
@@ -215,8 +216,12 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
                 document: Some(path.clone()),
                 markdown: source,
                 ranges,
-                obligations: vec![],
-                estimate: 0,
+                changes: vec![],
+                document_range: Some([
+                    start,
+                    start + block.trim_end_matches('\n').matches('\n').count(),
+                ]),
+                deleted: false,
             });
         }
     }
@@ -289,10 +294,12 @@ fn import_candidate(
 }
 
 fn markdown_path(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".markdown")
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+    })
 }
 
-fn markdown_blocks<'a>(source: &'a str, path: &str) -> Vec<(&'a str, String)> {
+fn markdown_blocks<'a>(source: &'a str, path: &str) -> Vec<(&'a str, String, usize)> {
     let mut offsets = Vec::new();
     let mut heading = path.rsplit('/').next().unwrap_or(path).to_owned();
     let mut heading_text = String::new();
@@ -317,19 +324,30 @@ fn markdown_blocks<'a>(source: &'a str, path: &str) -> Vec<(&'a str, String)> {
                         heading.clone_from(&heading_text);
                     }
                     if let Some(block) = source.get(start..bytes.end) {
-                        offsets.push((block, heading.clone()));
+                        offsets.push((block, heading.clone(), start));
                     }
                     heading_open = false;
                 }
             }
-            Event::Rule if depth == 0 => offsets.push((&source[bytes], heading.clone())),
+            Event::Rule if depth == 0 => {
+                offsets.push((&source[bytes.clone()], heading.clone(), bytes.start))
+            }
             _ => {}
         }
     }
     if offsets.is_empty() && !source.trim().is_empty() {
-        offsets.push((source, heading));
+        offsets.push((source, heading, 0));
     }
+    let mut cursor = 0;
+    let mut line = 1;
     offsets
+        .into_iter()
+        .map(|(block, title, offset)| {
+            line += source[cursor..offset].matches('\n').count();
+            cursor = offset;
+            (block, title, line)
+        })
+        .collect()
 }
 
 fn relative(document: &str, raw_path: &str) -> Option<String> {

@@ -1,7 +1,7 @@
 use crate::{
     knowledge::Diagnostic,
     project::{self, RECORD},
-    review::{self, Model},
+    reader::Model,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -105,11 +105,11 @@ pub fn tasks(model: &Model) -> Tasks {
         });
     }
     let mut changed = BTreeMap::<&str, (usize, usize, usize)>::new();
-    for item in model.obligations.iter().filter(|item| item.path != RECORD) {
+    for item in model.changes.iter().filter(|item| item.path != RECORD) {
         let statistics = changed.entry(&item.path).or_default();
         if item.side == "base" {
             statistics.1 += 1;
-        } else if item.level == "key" {
+        } else if item.side == "target" {
             statistics.0 += 1;
         } else {
             statistics.2 += 1;
@@ -118,9 +118,9 @@ pub fn tasks(model: &Model) -> Tasks {
     if !changed.is_empty() {
         let scope = changed.keys().copied().collect::<Vec<_>>().join(", ");
         let facts = changed.iter().map(|(path,(key,removed,ordinary))|
-            format!("{path}: {key} lecture-linked changes, {removed} removed lines, {ordinary} other obligations"))
+            format!("{path}: {key} added lines, {removed} removed lines, {ordinary} metadata changes"))
             .collect::<Vec<_>>().join("; ");
-        tasks.push(Task {id:"changed-design".into(),question:format!("{facts}. Which ordinary changes affect a documented decision or contract? Explain why their ownership and verification remain appropriate."),path:scope,focus:None});
+        tasks.push(Task {id:"changed-design".into(),question:format!("{facts}. Which changes affect a documented decision or contract? Explain why their ownership and verification remain appropriate."),path:scope,focus:None});
     }
     let task_set = project::digest(
         &serde_json::to_vec(&(
@@ -165,7 +165,7 @@ pub fn record(
                 (task.id != "changed-design").then_some(task.path);
         }
     }
-    let _lock = review::lock(root)?;
+    let _lock = project::lock(root)?;
     let path = project::safe_path(root, RECORD)?;
     fs::create_dir_all(path.parent().unwrap())?;
     let mut log: Log = if project::regular(&path)? {
