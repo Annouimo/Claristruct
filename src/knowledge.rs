@@ -1,0 +1,474 @@
+use crate::{
+    project::{Config, File},
+    python,
+};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+#[derive(Clone, Serialize)]
+pub struct Range {
+    pub path: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Focus {
+    pub id: usize,
+    pub title: String,
+    pub document: Option<String>,
+    pub markdown: String,
+    pub ranges: Vec<Range>,
+    pub obligations: Vec<String>,
+    pub estimate: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Definition {
+    pub name: String,
+    pub path: String,
+    pub start: usize,
+    pub end: usize,
+    pub signature: String,
+    pub comment: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Diagnostic {
+    pub level: &'static str,
+    pub path: String,
+    pub detail: String,
+    pub focus: Option<usize>,
+}
+
+pub fn warning(level: &'static str, path: &str, detail: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        level,
+        path: path.into(),
+        detail: detail.into(),
+        focus: None,
+    }
+}
+
+pub struct Knowledge {
+    pub foci: Vec<Focus>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub definitions: BTreeMap<String, Vec<Definition>>,
+    pub labels: BTreeMap<String, Range>,
+    pub imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
+    let mut result = Knowledge {
+        foci: vec![],
+        diagnostics: vec![],
+        definitions: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        imports: BTreeMap::new(),
+    };
+    let python_files = files
+        .values()
+        .filter(|file| file.path.ends_with(".py") && file.mode.starts_with("100"))
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    for file in files
+        .values()
+        .filter(|file| file.path.ends_with(".py") && file.mode.starts_with("100"))
+    {
+        let Some(source) = &file.text else {
+            result.diagnostics.push(warning(
+                "unknown",
+                &file.path,
+                "Python source unavailable. Review the file identity",
+            ));
+            continue;
+        };
+        match python::extract(source, |module, name| {
+            import_candidate(&python_files, &file.path, module, name)
+        }) {
+            Ok(index) if !index.partial => {
+                let definitions = index
+                    .symbols
+                    .into_iter()
+                    .map(|symbol| Definition {
+                        name: symbol.name,
+                        path: file.path.clone(),
+                        start: symbol.span.line,
+                        end: symbol.span.end_line,
+                        signature: symbol.signature,
+                        comment: symbol.docstring,
+                    })
+                    .collect();
+                result.definitions.insert(file.path.clone(), definitions);
+                let imports = result.imports.entry(file.path.clone()).or_default();
+                for target in index.imports.iter().flat_map(|import| &import.targets) {
+                    if let Some(name) = &target.name {
+                        let paths = imports.entry(name.clone()).or_default();
+                        let path = python_files[target.file].to_owned();
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                labels(&file.path, source, &mut result);
+            }
+            _ => result.diagnostics.push(warning(
+                "unknown",
+                &file.path,
+                "Python parsing is incomplete. Text review remains available",
+            )),
+        }
+    }
+    let documents = config.documents.clone().unwrap_or_else(|| {
+        files
+            .values()
+            .filter(|file| markdown_path(&file.path) && file.mode.starts_with("100"))
+            .map(|file| file.path.clone())
+            .collect()
+    });
+    let mut used = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for path in documents {
+        if !seen.insert(path.clone()) {
+            result
+                .diagnostics
+                .push(warning("error", &path, "Document is listed more than once"));
+            continue;
+        }
+        let Some(text) = files
+            .get(&path)
+            .filter(|file| file.mode.starts_with("100") && markdown_path(&path))
+            .and_then(|file| file.text.as_deref())
+        else {
+            result.diagnostics.push(warning(
+                "error",
+                &path,
+                "Configured document is not readable Markdown in this snapshot",
+            ));
+            continue;
+        };
+        let parser = Parser::new_ext(text, Options::all());
+        let mut reference_spans = parser
+            .reference_definitions()
+            .iter()
+            .map(|(_, def)| def.span.clone())
+            .collect::<Vec<_>>();
+        reference_spans.sort_by_key(|span| span.start);
+        let references = reference_spans
+            .into_iter()
+            .filter_map(|span| text.get(span))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (block, mut title) in markdown_blocks(text, &path) {
+            let source = if references.is_empty() {
+                block.to_owned()
+            } else {
+                format!("{block}\n\n{references}\n")
+            };
+            let mut ranges = Vec::new();
+            for event in Parser::new_ext(&source, Options::all()) {
+                if let Event::Start(Tag::Link { dest_url, .. }) = event {
+                    let Some((raw_path, raw_label)) = dest_url.split_once('#') else {
+                        continue;
+                    };
+                    if raw_path.is_empty() || raw_path.contains(':') || raw_path.starts_with("//") {
+                        continue;
+                    }
+                    let target = relative(&path, raw_path);
+                    let python = target
+                        .as_deref()
+                        .is_some_and(|target| target.ends_with(".py"))
+                        || raw_path.ends_with(".py");
+                    if !python {
+                        continue;
+                    }
+                    let label = percent_encoding::percent_decode_str(raw_label).decode_utf8_lossy();
+                    let key = target.map(|target| format!("{target}#{label}"));
+                    if let Some((key, range)) = key
+                        .as_ref()
+                        .and_then(|key| result.labels.get(key).map(|range| (key, range)))
+                    {
+                        if used.insert((result.foci.len(), key.clone())) {
+                            ranges.push(range.clone());
+                        }
+                    } else {
+                        result.diagnostics.push(warning(
+                            "error",
+                            &path,
+                            format!("Missing or invalid source link {dest_url}"),
+                        ));
+                    }
+                }
+            }
+            if title.is_empty() {
+                title = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            }
+            result.foci.push(Focus {
+                id: result.foci.len(),
+                title,
+                document: Some(path.clone()),
+                markdown: source,
+                ranges,
+                obligations: vec![],
+                estimate: 0,
+            });
+        }
+    }
+    for key in result.labels.keys() {
+        if !used.iter().any(|(_, used)| used == key) {
+            result.diagnostics.push(warning(
+                "warning",
+                key,
+                "Source label is unused by the configured documents",
+            ));
+        }
+    }
+    result
+}
+
+fn import_candidate(
+    files: &[&str],
+    source: &str,
+    module: &str,
+    name: Option<&str>,
+) -> Option<python::Target> {
+    let name = name?;
+    let normalized = module.trim_start_matches('.');
+    let dots = module.len() - normalized.len();
+    let relative = normalized.replace('.', "/");
+    let parent = source.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let prefix = if dots == 0 {
+        None
+    } else {
+        let mut directory = parent;
+        for _ in 1..dots {
+            directory = directory.rsplit_once('/')?.0;
+        }
+        Some(directory)
+    };
+    let candidates = files
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| {
+            let module = path
+                .strip_suffix("/__init__.py")
+                .or_else(|| path.strip_suffix(".py"))
+                .unwrap_or(path);
+            if let Some(prefix) = prefix {
+                let expected = if relative.is_empty() {
+                    prefix.to_owned()
+                } else if prefix.is_empty() {
+                    relative.clone()
+                } else {
+                    format!("{prefix}/{relative}")
+                };
+                module == expected
+            } else {
+                module == relative
+                    || module
+                        .strip_suffix(&relative)
+                        .is_some_and(|prefix| prefix.ends_with('/') && source.starts_with(prefix))
+            }
+        })
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    if candidates.len() != 1 {
+        return None;
+    }
+    Some(python::Target {
+        file: candidates[0],
+        name: Some(name.into()),
+        evidence: "repository candidate",
+    })
+}
+
+fn markdown_path(path: &str) -> bool {
+    path.ends_with(".md") || path.ends_with(".markdown")
+}
+
+fn markdown_blocks<'a>(source: &'a str, path: &str) -> Vec<(&'a str, String)> {
+    let mut offsets = Vec::new();
+    let mut heading = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let mut heading_text = String::new();
+    let mut depth = 0;
+    let mut start = 0;
+    let mut heading_open = false;
+    for (event, bytes) in Parser::new_ext(source, Options::all()).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    start = bytes.start;
+                    heading_open = matches!(tag, Tag::Heading { .. });
+                    heading_text.clear();
+                }
+                depth += 1;
+            }
+            Event::Text(text) | Event::Code(text) if heading_open => heading_text.push_str(&text),
+            Event::End(kind) => {
+                depth -= 1;
+                if depth == 0 {
+                    if matches!(kind, TagEnd::Heading(_)) && !heading_text.is_empty() {
+                        heading.clone_from(&heading_text);
+                    }
+                    if let Some(block) = source.get(start..bytes.end) {
+                        offsets.push((block, heading.clone()));
+                    }
+                    heading_open = false;
+                }
+            }
+            Event::Rule if depth == 0 => offsets.push((&source[bytes], heading.clone())),
+            _ => {}
+        }
+    }
+    if offsets.is_empty() && !source.trim().is_empty() {
+        offsets.push((source, heading));
+    }
+    offsets
+}
+
+fn relative(document: &str, raw_path: &str) -> Option<String> {
+    let path = percent_encoding::percent_decode_str(raw_path)
+        .decode_utf8()
+        .ok()?;
+    if path.starts_with('/') || path.contains(['\\', '\0']) || path.contains(':') {
+        return None;
+    }
+    let mut parts = Path::new(document)
+        .parent()?
+        .to_str()?
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    for part in path.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            entry => parts.push(entry),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn labels(path: &str, source: &str, knowledge: &mut Knowledge) {
+    let language = tree_sitter_python::LANGUAGE.into();
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return;
+    };
+    let mut stack = vec![tree.root_node()];
+    let mut comments = Vec::new();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            comments.push(node);
+        } else {
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+    }
+    comments.sort_by_key(|node| node.start_byte());
+    let mut seen = BTreeSet::new();
+    let mut open = None;
+    for node in comments {
+        let line = node.start_position().row + 1;
+        let comment = &source[node.byte_range()];
+        let marker = comment.trim_start_matches('#').trim();
+        let mut parts = marker.split_whitespace();
+        let Some(kind) = parts
+            .next()
+            .filter(|kind| matches!(*kind, "@label" | "@begin" | "@end"))
+        else {
+            continue;
+        };
+        let name = parts.next().unwrap_or_default();
+        let line_start = node.start_byte() - node.start_position().column;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || parts.next().is_some()
+            || !source[line_start..node.start_byte()].trim().is_empty()
+        {
+            knowledge.diagnostics.push(warning(
+                "error",
+                path,
+                format!("Invalid standalone label marker at line {line}"),
+            ));
+            continue;
+        }
+        let key = format!("{path}#{name}");
+        if kind != "@end" && !seen.insert(key.clone()) {
+            knowledge.labels.remove(&key);
+            knowledge.diagnostics.push(warning(
+                "error",
+                path,
+                format!("Duplicate label {name} at line {line}"),
+            ));
+            continue;
+        }
+        match kind {
+            "@begin" if open.is_none() => {
+                open = Some((key, name, line, node.start_position().column))
+            }
+            "@end"
+                if open.as_ref().is_some_and(|(_, start, first, indent)| {
+                    *start == name && line > *first + 1 && *indent == node.start_position().column
+                }) =>
+            {
+                let (key, _, first, _) = open.take().unwrap();
+                knowledge.labels.insert(
+                    key,
+                    Range {
+                        path: path.into(),
+                        start: first + 1,
+                        end: line - 1,
+                    },
+                );
+            }
+            "@label" => {
+                let mut sibling = node.next_named_sibling();
+                while sibling.is_some_and(|next| next.kind() == "comment") {
+                    sibling = sibling.unwrap().next_named_sibling();
+                }
+                if let Some(next) = sibling
+                    .filter(|next| next.start_position().column == node.start_position().column)
+                {
+                    let span = python::Span::from(next);
+                    knowledge.labels.insert(
+                        key,
+                        Range {
+                            path: path.into(),
+                            start: span.line,
+                            end: span.end_line,
+                        },
+                    );
+                } else {
+                    knowledge.diagnostics.push(warning(
+                        "error",
+                        path,
+                        format!("No complete next syntax node for {name} at line {line}"),
+                    ));
+                }
+            }
+            _ => knowledge.diagnostics.push(warning(
+                "error",
+                path,
+                format!("Unmatched or nested range marker {name} at line {line}"),
+            )),
+        }
+    }
+    if let Some((_, name, line, _)) = open {
+        knowledge.diagnostics.push(warning(
+            "error",
+            path,
+            format!("Unclosed range {name} at line {line}"),
+        ));
+    }
+}
