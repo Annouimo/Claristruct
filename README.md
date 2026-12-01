@@ -23,7 +23,7 @@ Claristruct 是知识管理基础设施，而非阅读器。研究分为相互�
 
 ## 阅读入口
 
-- [PRODUCT.md](PRODUCT.md)：当前研究方向、候选模型、继承的阅读与版本设计、实验依据和待解决的问题。
+- [PRODUCT.md](PRODUCT.md)：当前研究方向、候选模型、继承的阅读与版本设计、实验依据；接续研究从 [当前研究入口](PRODUCT.md#8-当前研究入口新阶段交接) 开始。
 - [EXPERIENCE.md](EXPERIENCE.md)：可迁移的知识管理和 AI 协作工程经验。
 
 两个相互补充的实践对象是 [electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真和 Claristruct 自身。通过它们的知识管理提炼、验证和修正通用方法；基础设施成熟后逐步用于管理自身，不要求从第一版即实现自举。验收以人与 AI 能否更低成本地定位、理解、修改、验证知识，以及多种产物能否可靠共享同一来源为依据，不能以功能数量或页面效果代替。
