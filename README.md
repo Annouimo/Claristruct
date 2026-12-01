@@ -33,7 +33,7 @@ Claristruct 是可扩展的知识表达、组织、验证与转换基础设施�
 
 ## 首版运行
 
-正式实施以 [HANDOFF.md](HANDOFF.md) 为入口。安装、双栏审核、AI 工作流、静态构建及真实验收复现见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+首版是由 Git diff 驱动的工程阅读器。当前产品与施工规范以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为准。启动、AI 工作流、静态构建和 PIC 验证见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ### 安装与离线帮助
 
@@ -43,4 +43,4 @@ Claristruct 是可扩展的知识表达、组织、验证与转换基础设施�
 
 > Install Claristruct from https://github.com/Annouimo/Claristruct following its official installation instructions, then run `claristruct doctor` to verify the installation.
 
-运行 `claristruct guide --agent` 可离线查看当前版本的 AI 工作流、JSON 输入和审核边界。安装程序和初始化工程是两个独立操作。
+运行 `claristruct guide --agent` 可离线查看当前版本的 AI 工作流、JSON 输入和人工决策边界。安装程序和初始化工程是两个独立操作。

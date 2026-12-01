@@ -1,6 +1,6 @@
 # 研究与设计
 
-状态：知识阅读与人工审核的前端形态已通过多轮原型探索基本确定，进入工程细节设计与实施准备。当前参考为 [综合审核 Demo](https://demo.annouimo.com/claristruct/review/)（[源码](prototype/review-reader.html)）。长期自主知识描述语言与确定性转换方向不变；运行形态已确定为通用 CLI，共用分析内核支持静态构建、本地服务与检查；具体语法、数据模型、技术栈及正式接口尚未确定。旧 Rust / Svelte / Tree-sitter 阅读器仅为可评估复用的技术成果。长期原则见 [README.md](README.md)。
+> 当前产品采用 Git diff 驱动的工程阅读，以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为权威。下文保留长期研究及历史设计背景。第 8 节的人工审核、认可标签和布局预算已由新施工规范替代；第 8.17–8.18 节中不冲突的外围能力继续有效。
 
 ## 0. 已确认的研究路线
 
