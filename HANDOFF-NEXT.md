@@ -21,9 +21,23 @@
 | 配置与恢复 | 用户级配置与工程配置分离、配置来源、异常反馈、快照变化及临时进度恢复、并发与锁、版本兼容 |
 | 发布与退出 | GitHub Actions/Releases、内嵌前端的独立二进制、Shell/PowerShell 安装、主动更新及指定版本、失败恢复、卸载与缓存清理 |
 
-优先验证 macOS ARM64、Windows x64、Linux x64；无额外语言运行时，不要求消除系统 Git 或浏览器依赖。普通命令离线，不静默更新；不自动修改宿主工程。卸载保留工程配置、AI 工作记录、临时审核进度和 Git Tag。新增本地特权接口保留会话授权、Host/Origin、路径限制及明确用户授权。包管理器集成、多工程同时打开、MCP、桌面封装暂缓。
+优先验证 macOS ARM64、Windows x64、Linux x64；无额外语言运行时，不要求消除系统 Git 或浏览器依赖。普通命令离线，不静默更新；不自动修改宿主工程。卸载保留工程配置、AI 工作记录、临时审核进度和 Git Tag。新增本地特权接口保留会话授权、Host/Origin、路径限制及明确用户授权。包管理器集成、多工程同时打开、MCP、桌面封装及 Agent Skill 暂缓。
 
 外围页面可按现有交接实现最小可用入口；不借此重构核心阅读界面。发布流水线可并行推进；正式发布需另行确认，未验证平台明确标注。
+
+### 2.1 Agent 安装入口与版本同步指南
+
+首版在 README 安装部分提供简短、可直接复制给 Agent 的安装指令，例如：
+
+> Install Claristruct from https://github.com/Annouimo/Claristruct following its official installation instructions, then run `claristruct doctor` to verify the installation.
+
+指令引用官方安装渠道，由 Agent 根据实际系统、架构和已有安装状态选择方式；不得将尚未发布的安装能力描述为已可用。安装工具与初始化宿主工程分离，安装授权不等于修改宿主配置的授权。
+
+提供随二进制交付、离线可读的 Agent 指南，建议入口 `claristruct guide --agent`（具体命令可复用现有 guide/help 机制）。指南以当前程序版本的实际能力为准，说明工程识别、阅读、修改、check、self-check、工作记录、人工审核边界、结构化输入输出及错误处理；包含必要示例、参数、退出码及 schema 说明或对应查询入口。未实现能力明确标注，不要求 Agent 猜测接口。与 CLI 帮助和用户指南共用权威信息，随版本更新并验证一致性。
+
+工程 AGENTS.md 的工具管理区块仅保留稳定工作约束及获取当前版本指南的入口，不复制整份命令手册。Agent 无需安装 Skill 即可完成工作流。首版不制作、分发或自动安装 Skill，不建设 Agent 平台专属插件。
+
+验收：在没有 Skill 的环境中，仅凭 README 安装说明和工程 AGENTS.md，能够找到官方安装方法、运行 doctor、离线获取当前版本 Agent 指南并按实际 CLI 完成一次隔离测试工程的工作流；不未经授权修改宿主工程或代替人工确认。检查指南示例与实际命令、参数和数据格式一致。
 
 ## 3. 两项已明确提出的核心改进
 
