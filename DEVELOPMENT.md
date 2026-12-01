@@ -86,3 +86,36 @@ PIC_PROJECT="$(cd ../../electric-propulsion-lab && pwd)" \
 - 布局预算为 690 px 的保守后端估算，包含目录标题、源行折行和上下文余量。实际页面另外测量，超限时显示原因并允许读取完整内容。1440×900 是此次桌面参考。静态阅读和实际浏览器验证与布局估算分开。
 - Python 采用 Tree-sitter，同文件语法定义和显式导入候选可追溯。未接入可选 LSP，动态绑定、类型、间接依赖和通用符号分析仍未知。未知语言仍提供文本及完整版本审核。
 - 大型仓库会读入较多文本，尚未验证规模上限。交付二进制仅在 Debian x86_64 实测，macOS arm64、Windows x64、其他浏览器、安装器和发行环节未验证。
+
+## 并行实施切片（HANDOFF-NEXT）
+
+### 启动、诊断和接入
+
+- 直接运行二进制进入本地首页并尝试打开浏览器。无可用桌面时，运行 `claristruct launcher --no-browser --port 0`，打开打印的回环地址。首页支持绝对路径、原生选择器（macOS 的 osascript、Windows 的 PowerShell/Windows Forms，Linux 有桌面及 zenity 时）、最近路径和单工程切换。找不到仓库时可修正路径或移除最近记录。
+- `claristruct doctor [--project PATH] [--json]` 与首页使用同一诊断内核。必要错误返回非零，缺少可选能力仅报告降级。Git、回环端口及前端经过探测。浏览器启动、目录权限和写入可用性分别报告未实测或只读权限检查。导出不含路径、源码、环境变量或凭据。诊断不联网、不写工作记录。
+- `claristruct init --project PATH --preview --agents` 预览配置、空排除规则和可选的 AI 区块。CLI 去掉 `--preview` 为显式执行；Web 另需确认，并核对预览内容的指纹。每个文件单独原子替换；若后续文件写入失败，可重新预览并完成剩余项。曾由工具写入的旧版区块可更新，用户已改写或标记冲突的区块保留并报告。
+- `claristruct agents status|update|remove --project PATH` 默认显示状态或变更预览；更新和解除加 `--apply` 执行。区块外内容原样保留。可通过 `claristruct guide` 和 `claristruct guide --agent` 获取嵌入二进制的离线指南。命令详见 `--help`。
+- `claristruct config --show` 显示平台标准用户目录的 settings.json 路径及生效值。支持 schema 1、最近路径、浏览器开关、端口、stable/preview 更新渠道及预留 LSP 路径。CLI 端口覆盖用户端口；LSP 路径暂未启用。配置异常时首页报告问题并可按默认值打开，保留原文件；先修复或移走原文件才能重新记录最近路径。
+- 阅读页可显式检查快照是否变化，旧内容可继续只读查看。刷新重新解析当前 ref 或工作区，轮换会话令牌并继承仍有效的逐行确认。旧进度和工作记录无 schema 字段时按 schema 1 读取，未知版本报错并保留原文件。锁残留时先确认进程已退出。不带工具版本的旧检查和自查记录显示为过期，保留原记录供查看。
+
+### 普通审核与分析数据
+
+- 普通义务按同文件、目标侧投影位置、临近距离及所属语法边界组合。替换的增删可同组。四行邻近阈值、22 行软预算只影响阅读分组，长连续变更保留并依旧报告超限。删除仍保留旧行号和旧文本，非文本保留文件义务。分组复用已有行 ID 和进度键。
+- Python 用随前端打包的 highlight.js grammar 按完整版本文件或完整 Markdown 代码块高亮。旧行使用基准文本，过长或未知内容保留原文。字符串和注释中的单词不生成源码跳转候选。显示不改动行号或确认身份。
+- 模型的 `source_analysis` 按 base/target 保存注释原文、纯文本版本、字节/行范围、所属定义和类型。标签、指令、普通注释、docstring 分开。解析不完整标记为未知。模型 `context` 提供签名、候选局部赋值和控制头、局部契约及短定义范围，与界面的默认展开分离。
+- `structure` 记录焦点的标注范围、文件与目录数、显式导入候选和关联变更数。设计提示结合实际变更发出，导入候选不代表运行时已解析关系。聚合条统计完整应审集合，调整分组或高亮不计作审核。布局估算仍为保守估算。这轮没有重新设计注释位置、焦点动作或源码空间分配。
+
+### 分发和卸载
+
+- `.github/workflows/distribution.yml` 为 Linux x64 musl、macOS arm64、Windows x64 构建嵌入 UI 的程序并打包，验证版本和 doctor，输出 target triple 命名的归档、二进制和 SHA256 清单。手动运行仅生成构建产物；发布需要明确创建对应版本标签。本轮未创建标签或 Releases。
+- 官方发布后，macOS/Linux 可用 `sh scripts/install.sh [版本]`，Windows 可用 `powershell -File scripts/install.ps1 -Version 版本`。脚本核对官方 SHA256、探测新程序能否启动，并拒绝覆盖未管理的同名程序。直接下载的官方二进制可用 `update --adopt` 按官方校验和验证后登记。
+- `update --check` 明确查询官方版本，`update --version VERSION` 可安装指定版本，降级需 `--allow-downgrade`。普通命令不发起更新。更新限已登记程序；校验和或启动验证失败时保留旧版，替换后的烟测失败尝试回滚。记录目录和项目标签独立于安装。
+- `uninstall --yes` 仅移除登记的程序和登记标记。默认保留用户设置、最近打开和全部工程记录。当前没有持久下载缓存；`clean` 列出设置位置，`clean --settings --yes` 才删除用户设置。指定锁残留时先检查有无运行中的安装进程。
+
+### 本轮实测与待验证项
+
+- Debian x86_64 使用内嵌 UI 的 release 构建。Rust 11 项测试通过，前端类型检查 0 错误、0 警告，Vite 生产构建通过。Chromium 6 项测试通过，包含真实 PIC 固定提交、隔离副本中的讲义、逐行覆盖和增量继承、过期工作记录、启动与工程切换、预览授权和报告脱敏、旧侧及静态高亮。测试只在隔离仓库写入审核状态。
+- 可用 `CLARISTRUCT_BIN="$PWD/target/release/claristruct" PIC_PROJECT=/path/to/electric-propulsion-lab CHROMIUM=/usr/bin/chromium CLARISTRUCT_EVIDENCE=/tmp/claristruct-evidence npm --prefix frontend run test:e2e` 复现并输出启动首页、PIC 讲义、历史高亮及静态阅读截图。
+- `sh scripts/test-install-linux.sh target/release/claristruct` 用实际构建和本地校验清单验证安装、拒绝覆盖非托管程序、错误校验和保留旧版，以及卸载保留用户和项目文件。Rust 回归用可执行测试件验证替换后启动失败时恢复旧程序，替换步骤使用本地复制注入故障。
+- GitHub Releases 列表为空。当前运行环境对官方 API 的证书验证报 UnknownIssuer，已安装程序保持原样。没有验证真实资产下载、跨版本自更新或实际平台回滚。GitHub Actions 发布矩阵尚未运行，Linux musl 打包、macOS ARM64 和 Windows x64 的安装及平台选择器仍待实测。
+- 阅读器的注释位置、焦点与探索交互、审核操作布局和动态空间分配沿用现状，等待新 Demo。候选分析仍限 Python 的可靠语法事实和显式导入，预留的可选 LSP 没有接入。
