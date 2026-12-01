@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it'
+import { highlight } from './highlight'
 import { katex } from '@mdit/plugin-katex'
 
 export type Range = { path: string; start: number; end: number }
@@ -10,16 +11,17 @@ export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; pa
 type WorkRecord = {
   base: string | null
   calls?: { tool: string; unix_seconds: number; scope: string; fingerprint: string }[]
-  check?: { fingerprint: string; diagnostics: Diagnostic[] }
-  self_check?: { fingerprint: string; responses: Record<string, { response: string; handoff: boolean; path?: string }> }
+  check?: { tool_version?: string; fingerprint: string; diagnostics: Diagnostic[] }
+  self_check?: { tool_version?: string; fingerprint: string; responses: Record<string, { response: string; handoff: boolean; path?: string }> }
 }
-export type View = { token: string; accepted: string[]; writable: boolean; tag: string | null; base_trusted: boolean; static_site: boolean; model: {
+export type View = { token: string; accepted: string[]; writable: boolean; tag: string | null; base_trusted: boolean; static_site: boolean; changed?: boolean; tool_version?: string; model: {
   title: string; base: string | null; target: string | null; fingerprint: string; foci: Focus[]; files: File[];
   obligations: Obligation[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
-  labels: Record<string, Range>; imports: Record<string, Record<string, string[]>>; budget: number; work_record?: WorkRecord
+  labels: Record<string, Range>; imports: Record<string, Record<string, string[]>>; budget: number; source_analysis?: Record<string, Record<string, { annotations: { raw: string }[] }>>; work_record?: WorkRecord
 } }
 
 export type Action =
+  | { action: 'inspect' | 'refresh' }
   | { action: 'mark'; ids: string[]; accepted: boolean }
   | { action: 'finish'; commit: string }
   | { action: 'open'; target: string; worktree: boolean }
@@ -35,7 +37,7 @@ export const submit = (token: string, action: Action) => request('./api/review/'
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(action),
 })
 
-const md = new MarkdownIt({ html: false }).use(katex, { output: 'mathml', trust: false, throwOnError: false, maxExpand: 100, maxSize: 20 })
+const md = new MarkdownIt({ html: false, highlight }).use(katex, { output: 'mathml', trust: false, throwOnError: false, maxExpand: 100, maxSize: 20 })
 md.renderer.rules.image = (tokens, index) => '<span>[' + md.utils.escapeHtml(tokens[index].content) + ']</span>'
 md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   const token = tokens[index]

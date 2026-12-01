@@ -22,6 +22,8 @@ pub struct Obligation {
     pub line: Option<usize>,
     pub text: String,
     pub level: &'static str,
+    /// Position near this change in the target. Original line and identity stay independent.
+    pub target_anchor: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -38,7 +40,19 @@ pub struct Model {
     pub labels: BTreeMap<String, Range>,
     pub imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub budget: usize,
+    pub source_analysis: BTreeMap<String, BTreeMap<String, crate::analysis::FileAnalysis>>,
+    pub context: BTreeMap<usize, Vec<crate::analysis::ContextFact>>,
+    pub structure: BTreeMap<usize, StructureObservation>,
     pub work_record: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+pub struct StructureObservation {
+    ranges: usize,
+    files: usize,
+    directories: usize,
+    direct_import_candidates: usize,
+    changed_lines: usize,
 }
 
 #[derive(Serialize)]
@@ -140,7 +154,12 @@ pub fn build(
                 *unique.entry(line).or_default() += 1;
             }
             let diff = TextDiff::from_lines(a, b);
+            let mut next_target = 1;
             for item in diff.iter_all_changes() {
+                let target_anchor = item.new_index().map_or(next_target, |i| i + 1);
+                if item.new_index().is_some() {
+                    next_target = target_anchor + 1;
+                }
                 let (side, index, version) = match item.tag() {
                     ChangeTag::Equal if newly_included => {
                         ("target", item.new_index().unwrap(), after.unwrap())
@@ -169,6 +188,7 @@ pub fn build(
                     line: Some(index + 1),
                     text: value.trim_end_matches(['\r', '\n']).into(),
                     level: "ordinary",
+                    target_anchor: Some(target_anchor),
                 });
                 found = true;
             }
@@ -183,6 +203,7 @@ pub fn build(
                 line: None,
                 text,
                 level: "ordinary",
+                target_anchor: None,
             });
         }
     }
@@ -225,77 +246,35 @@ pub fn build(
         .iter()
         .filter(|item| item.level == "ordinary")
         .collect::<Vec<_>>();
-    let mut index = 0;
-    while index < ordinary.len() {
-        let first = ordinary[index];
-        let mut end = index + 1;
-        while end < ordinary.len()
-            && ordinary[end].path == first.path
-            && ordinary[end].side == first.side
-            && ordinary[end - 1]
-                .line
-                .zip(ordinary[end].line)
-                .is_some_and(|(a, b)| a + 1 == b)
-        {
-            end += 1;
-        }
-        let last = ordinary[end - 1];
-        let ranges = if first.side == "target" {
-            first
-                .line
-                .zip(last.line)
-                .map(|(start, end)| {
-                    vec![Range {
-                        path: first.path.clone(),
-                        start,
-                        end,
-                    }]
-                })
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+    for group in crate::grouping::groups(&ordinary, &knowledge.definitions) {
+        let first = group[0];
+        let ranges = crate::grouping::target_range(&group).into_iter().collect();
         let markdown = first
-            .line
-            .and_then(|line| {
-                knowledge
-                    .definitions
-                    .get(&first.path)
-                    .and_then(|symbols| {
-                        symbols
-                            .iter()
-                            .filter(|symbol| symbol.start <= line && line <= symbol.end)
-                            .min_by_key(|symbol| symbol.end - symbol.start)
-                    })
-                    .and_then(|symbol| symbol.comment.clone())
-            })
+            .target_anchor
+            .and_then(|line| crate::grouping::owner(&first.path, line, &knowledge.definitions))
+            .and_then(|symbol| symbol.comment.clone())
             .unwrap_or_default();
+        let kind = if first.side == "metadata" {
+            "文件变化"
+        } else if group.iter().all(|item| item.side == "base") {
+            "删除"
+        } else {
+            "变更"
+        };
         let mut focus = Focus {
             id: knowledge.foci.len(),
-            title: format!(
-                "{} · {}",
-                first.path,
-                match first.side {
-                    "base" => "删除",
-                    "metadata" => "文件变化",
-                    _ => "变更",
-                }
-            ),
+            title: format!("{} · {kind}", first.path),
             document: None,
             markdown,
             ranges,
-            obligations: ordinary[index..end]
-                .iter()
-                .map(|item| item.id.clone())
-                .collect(),
+            obligations: group.iter().map(|item| item.id.clone()).collect(),
             estimate: 0,
         };
         focus.estimate = estimate(&focus, &files, &knowledge.definitions, &obligations);
         if config.design_feedback != Some(false) && focus.estimate > BUDGET {
-            knowledge.diagnostics.push(Diagnostic { level:"design",path:first.path.clone(),detail:format!("Estimated source height {} px exceeds {} px. Retain context and hand this focus to the reviewer",focus.estimate,BUDGET),focus:Some(focus.id) });
+            knowledge.diagnostics.push(Diagnostic { level:"design", path:first.path.clone(), detail:format!("Estimated source height {} px exceeds {} px. Retain context and hand this focus to the reviewer",focus.estimate,BUDGET),focus:Some(focus.id) });
         }
         knowledge.foci.push(focus);
-        index = end;
     }
     let covered = knowledge
         .foci
@@ -313,10 +292,7 @@ pub fn build(
                 .text
                 .as_deref()
                 .context("Work record must be readable UTF-8")
-                .and_then(|text| {
-                    serde_json::from_str::<crate::evidence::Log>(text)
-                        .context("Invalid AI work record schema")
-                })
+                .and_then(|text| crate::evidence::parse(text))
                 .and_then(|record| Ok(serde_json::to_value(record)?));
             match parsed {
                 Ok(record) => Some(record),
@@ -333,6 +309,68 @@ pub fn build(
     } else {
         None
     };
+    let target_analysis = crate::analysis::files(scoped_files.values());
+    let context = knowledge
+        .foci
+        .iter()
+        .filter(|focus| !focus.ranges.is_empty())
+        .map(|focus| {
+            (
+                focus.id,
+                crate::analysis::context(&focus.ranges, &target_analysis, &knowledge.definitions),
+            )
+        })
+        .collect();
+    let mut structure = BTreeMap::new();
+    for focus in knowledge
+        .foci
+        .iter()
+        .filter(|focus| !focus.ranges.is_empty())
+    {
+        let files = focus
+            .ranges
+            .iter()
+            .map(|range| range.path.as_str())
+            .collect::<BTreeSet<_>>();
+        let folders = files
+            .iter()
+            .map(|path| path.rsplit_once('/').map_or("", |(directory, _)| directory))
+            .collect::<BTreeSet<_>>();
+        let direct_imports = files
+            .iter()
+            .filter_map(|path| knowledge.imports.get(*path))
+            .flat_map(|imports| imports.values().flatten())
+            .collect::<BTreeSet<_>>();
+        let observation = StructureObservation {
+            ranges: focus.ranges.len(),
+            files: files.len(),
+            directories: folders.len(),
+            direct_import_candidates: direct_imports.len(),
+            changed_lines: focus.obligations.len(),
+        };
+        if config.design_feedback != Some(false)
+            && observation.directories > 1
+            && observation.changed_lines > 0
+            && focus.document.as_ref().is_some_and(|path| {
+                old.files
+                    .get(path)
+                    .zip(target.files.get(path))
+                    .is_none_or(|(a, b)| a.hash != b.hash)
+            })
+        {
+            knowledge.diagnostics.push(Diagnostic {level:"design",path:focus.document.clone().unwrap(),
+                detail:format!("This changed lecture focus spans {} labeled ranges in {} files and {} directories. Confirm that the cross-directory relationship expresses one decision and that its ownership is clear.", observation.ranges,observation.files,observation.directories),
+                focus:Some(focus.id)});
+        }
+        structure.insert(focus.id, observation);
+    }
+    let source_analysis = BTreeMap::from([
+        ("target".into(), target_analysis),
+        (
+            "base".into(),
+            crate::analysis::files(old.files.values().filter(|file| visible(&file.path))),
+        ),
+    ]);
     Ok(Model {
         title: config.title.unwrap_or_else(|| "Claristruct".into()),
         base: old.commit.clone(),
@@ -346,6 +384,9 @@ pub fn build(
         labels: knowledge.labels,
         imports: knowledge.imports,
         budget: BUDGET,
+        source_analysis,
+        context,
+        structure,
         work_record,
     })
 }
@@ -452,12 +493,23 @@ fn estimate(
     44 + (collapsed + folders.len()) * 25 + paths.len() * 26 + (wraps + old) * 22 + paths.len() * 14
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Progress {
+    #[serde(default = "project::schema_one")]
+    schema: u32,
     pub base: Option<String>,
     pub accepted: BTreeSet<String>,
 }
 
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            base: None,
+            accepted: BTreeSet::new(),
+        }
+    }
+}
 pub fn progress_path(root: &Path) -> Result<PathBuf> {
     Ok(project::git_dir(root)?.join("claristruct-progress.json"))
 }
@@ -465,14 +517,20 @@ pub fn progress_path(root: &Path) -> Result<PathBuf> {
 pub fn progress(root: &Path, base: &Option<String>) -> Result<Progress> {
     let path = progress_path(root)?;
     let mut progress: Progress = if project::regular(&path)? {
-        serde_json::from_slice(&fs::read(path)?)?
+        serde_json::from_slice(&fs::read(path)?).context(
+            "Temporary progress is damaged. Preserve the file and repair it before reviewing",
+        )?
     } else {
         Progress::default()
     };
+    ensure!(
+        progress.schema == 1,
+        "Unsupported progress schema. Use a compatible version and preserve the file"
+    );
     if &progress.base != base {
         progress = Progress {
             base: base.clone(),
-            accepted: BTreeSet::new(),
+            ..Progress::default()
         };
     }
     Ok(progress)
@@ -490,7 +548,7 @@ pub fn lock(root: &Path) -> Result<Lock> {
         .create_new(true)
         .write(true)
         .open(&path)
-        .context("Cannot acquire Claristruct write lock")?;
+        .context("Cannot acquire Claristruct write lock. Close other writers; remove the lock only after verifying no writer is active")?;
     Ok(Lock(path))
 }
 

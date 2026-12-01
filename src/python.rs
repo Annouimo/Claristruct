@@ -30,6 +30,7 @@ pub struct Symbol {
     pub kind: &'static str,
     pub name: String,
     pub signature: String,
+    pub signature_start: usize,
     pub decorators: Vec<String>,
     pub docstring: Option<String>,
     pub span: Span,
@@ -124,7 +125,7 @@ pub fn extract(
                 let docstring = expression
                     .filter(|child| child.kind() == "expression_statement")
                     .and_then(|child| child.named_child(0))
-                    .filter(|child| matches!(child.kind(), "string" | "concatenated_string"))
+                    .filter(|child| crate::analysis::plain_string(*child, source))
                     .map(|child| text(child, source).to_owned());
                 let wrapper = node
                     .parent()
@@ -157,6 +158,7 @@ pub fn extract(
                     signature: source[node.start_byte()..signature_end]
                         .trim_end()
                         .to_owned(),
+                    signature_start: node.start_position().row + 1,
                     decorators,
                     docstring,
                     span: wrapper.into(),

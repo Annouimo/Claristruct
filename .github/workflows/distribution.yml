@@ -1,0 +1,89 @@
+name: Claristruct distribution
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: macos-14
+            target: aarch64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: npm ci --prefix frontend
+      - run: npm run check --prefix frontend
+      - run: npm run build --prefix frontend
+      - run: cargo test --locked --features embedded-ui --target ${{ matrix.target }}
+      - run: cargo build --locked --release --features embedded-ui --target ${{ matrix.target }}
+      - name: Package and smoke test
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+          REF: ${{ github.ref }}
+        run: |
+          import hashlib, os, pathlib, shutil, subprocess, tarfile, zipfile
+          target = os.environ['TARGET']
+          suffix = '.exe' if 'windows' in target else ''
+          binary = pathlib.Path('target', target, 'release', 'claristruct' + suffix)
+          version = subprocess.check_output([binary.resolve(), '--version'], text=True).strip().split()[-1]
+          ref = os.environ['REF']
+          if ref.startswith('refs/tags/'):
+              assert ref == 'refs/tags/v' + version, 'Release tag does not match Cargo.toml'
+          subprocess.run([binary.resolve(), 'doctor'], check=True)
+          out = pathlib.Path('release'); out.mkdir()
+          raw = out / ('claristruct-' + target + suffix)
+          shutil.copy2(binary, raw)
+          archive = out / ('claristruct-' + target + ('.zip' if suffix else '.tar.gz'))
+          if suffix:
+              with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED) as bundle:
+                  bundle.write(binary, binary.name)
+          else:
+              with tarfile.open(archive,'w:gz') as bundle:
+                  bundle.add(binary, arcname=binary.name)
+          sums = ''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n' for path in [raw,archive])
+          (out / ('SHA256SUMS-' + target)).write_text(sums, encoding='utf-8', newline='\n')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claristruct-${{ matrix.target }}
+          path: release/*
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release
+          cat SHA256SUMS-* > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          extra=()
+          if [[ "$TAG" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --generate-notes "${extra[@]}" claristruct-* SHA256SUMS

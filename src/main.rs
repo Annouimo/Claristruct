@@ -1,10 +1,15 @@
+mod analysis;
+mod distribution;
 mod evidence;
 mod frontend;
 mod git;
+mod grouping;
 mod knowledge;
+mod launcher;
 mod project;
 mod python;
 mod review;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -21,7 +26,7 @@ use review::Model;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -31,7 +36,7 @@ use std::{
 #[command(version, about = "Read engineering knowledge and review Git changes")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Args, Clone)]
@@ -47,11 +52,65 @@ struct Input {
 }
 #[derive(Subcommand)]
 enum Command {
+    Update {
+        #[arg(long, conflicts_with_all=["check","version","allow_downgrade"])]
+        adopt: bool,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        yes: bool,
+    },
+    Clean {
+        #[arg(long)]
+        settings: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    Launcher {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long)]
+        assets: Option<PathBuf>,
+    },
+    Doctor {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        assets: Option<PathBuf>,
+    },
+    Guide {
+        #[arg(long)]
+        agent: bool,
+    },
+    Config {
+        #[arg(long)]
+        show: bool,
+    },
+    Agents {
+        #[arg(value_parser=["status","update","remove"])]
+        operation: String,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
     Init {
         #[arg(long, default_value = ".")]
         project: PathBuf,
         #[arg(long)]
         agents: bool,
+        #[arg(long)]
+        preview: bool,
     },
     Read {
         #[command(flatten)]
@@ -158,35 +217,6 @@ fn load_with_record(
     Ok((root, model))
 }
 
-fn init(root: &Path, agents: bool) -> Result<()> {
-    let root = project::git_root(root)?;
-    let _lock = review::lock(&root)?;
-    let config = root.join(project::CONFIG);
-    if !project::regular(&config)? {
-        fs::OpenOptions::new().write(true).create_new(true).open(config)?.write_all(b"# Set documents in reading order. Omit to discover tracked Markdown.\n# documents = [\"docs/design.md\"]\n")?;
-    }
-    if agents {
-        let path = root.join("AGENTS.md");
-        let exists = project::regular(&path)?;
-        let existing = if exists {
-            fs::read_to_string(&path)?
-        } else {
-            String::new()
-        };
-        let block = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nRun `claristruct read`, modify the project, then run `claristruct check` and `claristruct self-check`. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms the completed review in the local interface.\n<!-- /claristruct-workflow -->\n";
-        if !existing.contains("<!-- claristruct-workflow -->") {
-            let mut options = fs::OpenOptions::new();
-            if exists {
-                options.append(true);
-            } else {
-                options.create_new(true).write(true);
-            }
-            writeln!(options.open(path)?, "\n{block}")?;
-        }
-    }
-    Ok(())
-}
-
 struct App {
     input: Input,
     root: PathBuf,
@@ -194,8 +224,9 @@ struct App {
     model: Model,
     writable: bool,
     tag: Option<String>,
+    changed: bool,
 }
-type Shared = Arc<Mutex<App>>;
+type Shared = Arc<Mutex<Option<App>>>;
 type ApiError = (StatusCode, String);
 
 #[derive(Serialize)]
@@ -207,9 +238,49 @@ struct View<'a> {
     tag: Option<&'a str>,
     base_trusted: bool,
     static_site: bool,
+    changed: bool,
+    tool_version: &'static str,
 }
 
 impl App {
+    fn open(input: Input, readonly: bool) -> Result<Self> {
+        let (root, model) = load(&input, None)?;
+        let tag = model
+            .target
+            .as_deref()
+            .filter(|target| project::trusted(&root, target))
+            .map(|target| format!("claristruct/reviewed/{target}"));
+        Ok(Self {
+            input,
+            root,
+            model,
+            token: nonce()?,
+            writable: !readonly,
+            tag,
+            changed: false,
+        })
+    }
+
+    fn has_changed(&self) -> Result<bool> {
+        if self.input.worktree {
+            let current = Version::working(&self.root)?;
+            let record = current
+                .files
+                .get(project::RECORD)
+                .and_then(|file| file.text.as_deref())
+                .map(evidence::parse)
+                .transpose()?
+                .map(serde_json::to_value)
+                .transpose()?;
+            return Ok(
+                current.fingerprint() != self.model.fingerprint || record != self.model.work_record
+            );
+        }
+        let reference = self.input.target.as_deref().unwrap_or("HEAD");
+        let head = git::Snapshot::open(&self.root, reference)?;
+        Ok(Some(head.commit.as_str()) != self.model.target.as_deref())
+    }
+
     fn view(&self) -> Result<Response> {
         let progress = review::progress(&self.root, &self.model.base)?;
         let base_trusted = self
@@ -227,10 +298,12 @@ impl App {
                 .filter(|item| progress.accepted.contains(&item.id))
                 .map(|item| item.id.clone())
                 .collect(),
-            writable: self.writable,
+            writable: self.writable && !self.changed,
             tag: self.tag.as_deref(),
             base_trusted,
             static_site: false,
+            changed: self.changed,
+            tool_version: env!("CARGO_PKG_VERSION"),
         })
         .into_response())
     }
@@ -251,13 +324,16 @@ async fn work<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(move || {
         let mut app = app.lock().map_err(error)?;
-        run(&mut app).map_err(|e| error(format!("{e:#}")))
+        let app = app
+            .as_mut()
+            .ok_or((StatusCode::NOT_FOUND, "No repository is open".to_owned()))?;
+        run(app).map_err(|e| error(format!("{e:#}")))
     })
     .await
     .map_err(error)?
 }
 
-async fn view(State(app): State<Shared>) -> Result<Response, ApiError> {
+async fn review_view(State(app): State<Shared>) -> Result<Response, ApiError> {
     work(app, |app| app.view()).await
 }
 
@@ -271,6 +347,8 @@ enum Action {
     Finish {
         commit: String,
     },
+    Inspect,
+    Refresh,
     Open {
         target: String,
         #[serde(default)]
@@ -278,49 +356,40 @@ enum Action {
     },
 }
 
-async fn action(
+async fn review_action(
     State(app): State<Shared>,
     RoutePath(token): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<Response, ApiError> {
     work(app, move |app| {
         ensure!(token == app.token, "Stale review snapshot. Reload the page");
-        if let Action::Open { target, worktree } = action {
+        if matches!(action, Action::Inspect) {
+            app.changed = app.has_changed()?;
+            return app.view();
+        }
+        if let Action::Open { target, worktree } = &action {
             ensure!(
-                target.len() <= 160 && (!target.trim().is_empty() || worktree),
+                target.len() <= 160 && (!target.trim().is_empty() || *worktree),
                 "Enter a target ref or select worktree"
             );
             let mut input = app.input.clone();
-            input.worktree = worktree;
-            input.target = (!worktree).then_some(target);
-            let (_, model) = load(&input, None)?;
-            app.input = input;
-            app.model = model;
-            app.token = nonce()?;
-            app.tag = app
-                .model
-                .target
-                .as_deref()
-                .filter(|target| project::trusted(&app.root, target))
-                .map(|target| format!("claristruct/reviewed/{target}"));
+            input.worktree = *worktree;
+            input.target = (!worktree).then_some(target.clone());
+            *app = App::open(input, !app.writable)?;
+            return app.view();
+        }
+        if matches!(action, Action::Refresh) {
+            *app = App::open(app.input.clone(), !app.writable)?;
             return app.view();
         }
         ensure!(
-            app.writable && app.tag.is_none(),
-            "This review session is read-only"
+            app.writable && app.tag.is_none() && !app.changed,
+            "This review session is read-only. Refresh the snapshot before confirming"
         );
         let _lock = review::lock(&app.root)?;
         if app.input.worktree {
-            let current = Version::working(&app.root)?;
             ensure!(
-                current.fingerprint() == app.model.fingerprint
-                    && current
-                        .files
-                        .get(project::RECORD)
-                        .and_then(|file| file.text.as_deref())
-                        .map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-                        .flatten()
-                        == app.model.work_record,
+                !app.has_changed()?,
                 "Working snapshot changed. Refresh before confirming"
             );
         }
@@ -357,7 +426,7 @@ async fn action(
                     app.input.base.is_some(),
                 )?);
             }
-            Action::Open { .. } => unreachable!(),
+            Action::Open { .. } | Action::Inspect | Action::Refresh => unreachable!(),
         }
         app.view()
     })
@@ -401,27 +470,18 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
 }
 
 async fn serve(input: Input, port: u16, readonly: bool, assets: Option<PathBuf>) -> Result<()> {
-    let (root, model) = load(&input, None)?;
+    let app = App::open(input, readonly)?;
     let ui = frontend::Frontend::open(assets)?;
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| {
+            format!("Cannot listen on port {port}. Choose another port or use --port 0")
+        })?;
     let port = listener.local_addr()?.port();
-    let tag = model
-        .target
-        .as_deref()
-        .filter(|target| project::trusted(&root, target))
-        .map(|target| format!("claristruct/reviewed/{target}"));
-    let app = App {
-        input,
-        root,
-        token: nonce()?,
-        model,
-        writable: !readonly,
-        tag,
-    };
     let routes = Router::new()
-        .route("/api/review.json", get(view))
-        .route("/api/review/{token}", post(action))
-        .with_state(Arc::new(Mutex::new(app)));
+        .route("/api/review.json", get(review_view))
+        .route("/api/review/{token}", post(review_action))
+        .with_state(Arc::new(Mutex::new(Some(app))));
     println!("http://127.0.0.1:{port}/");
     axum::serve(
         listener,
@@ -451,6 +511,12 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
     );
     let temp = tempfile::tempdir_in(parent)?;
     frontend::Frontend::open(assets)?.copy_to(temp.path())?;
+    let index = temp.path().join("index.html");
+    let html = fs::read_to_string(&index)?;
+    fs::write(
+        index,
+        html.replacen("<html", "<html data-claristruct-static", 1),
+    )?;
     fs::create_dir(temp.path().join("api"))?;
     let data = View {
         token: "",
@@ -460,6 +526,8 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
         tag: None,
         base_trusted: false,
         static_site: true,
+        changed: false,
+        tool_version: env!("CARGO_PKG_VERSION"),
     };
     serde_json::to_writer(
         fs::File::create(temp.path().join("api/review.json"))?,
@@ -471,8 +539,101 @@ fn build(input: Input, output: &Path, scope: &str, assets: Option<PathBuf>) -> R
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Init { project, agents } => init(&project, agents),
+    let command = Cli::parse().command.unwrap_or(Command::Launcher {
+        port: None,
+        no_browser: false,
+        assets: None,
+    });
+    match command {
+        Command::Update {
+            adopt,
+            check,
+            version,
+            allow_downgrade,
+        } => {
+            if adopt {
+                distribution::adopt()
+            } else {
+                distribution::update(check, version.as_deref(), allow_downgrade)
+            }
+        }
+        Command::Uninstall { yes } => distribution::uninstall(yes),
+        Command::Clean { settings, yes } => distribution::clean(settings, yes),
+        Command::Launcher {
+            port,
+            no_browser,
+            assets,
+        } => launcher::run(port, no_browser, assets).await,
+        Command::Doctor {
+            project,
+            json,
+            assets,
+        } => {
+            let report = setup::doctor(project.as_deref(), assets);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for item in &report {
+                    println!(
+                        "{} {} · {} {}",
+                        item.level, item.item, item.detail, item.remedy
+                    );
+                }
+            }
+            if report.iter().any(|item| item.level == "error") {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Guide { agent } => {
+            print!(
+                "{}",
+                if agent {
+                    setup::GUIDE
+                } else {
+                    setup::USER_GUIDE
+                }
+            );
+            Ok(())
+        }
+        Command::Config { show: _ } => {
+            let path = setup::config_path()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"source":path,"values":setup::preferences()?})
+                )?
+            );
+            Ok(())
+        }
+        Command::Agents {
+            operation,
+            project,
+            apply,
+        } => {
+            let root = project::git_root(&project)?;
+            let plan = setup::plan(&root, &operation, true)?;
+            if apply {
+                setup::apply(&root, &operation, true, &plan.approval)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
+            Ok(())
+        }
+        Command::Init {
+            project,
+            agents,
+            preview,
+        } => {
+            let root = project::git_root(&project)?;
+            let plan = setup::plan(&root, "init", agents)?;
+            if preview {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                setup::apply(&root, "init", agents, &plan.approval)?;
+            }
+            Ok(())
+        }
         Command::Serve {
             input,
             port,

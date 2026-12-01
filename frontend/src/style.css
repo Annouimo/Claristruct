@@ -76,3 +76,8 @@ h3 button { border:0; background:none; font-size:14px; font-weight:700; padding:
 }
 @media(prefers-reduced-motion:reduce) { .collapse { transition:none } }
 .filehead.other { border-bottom:1px dashed var(--border); font-size:11px }
+.hljs-keyword,.hljs-literal,.hljs-built_in { color:#653aa6 }
+.hljs-string { color:#296642 }
+.hljs-comment { color:#566579;font-style:italic }
+.hljs-number { color:#964926 }
+.hljs-title,.hljs-decorator { color:#155b87 }

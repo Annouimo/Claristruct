@@ -1,3 +1,6 @@
+pub fn schema_one() -> u32 {
+    1
+}
 use crate::git::{self, Snapshot};
 use anyhow::{Context, Result, bail, ensure};
 use ignore::gitignore::GitignoreBuilder;

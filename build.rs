@@ -2,6 +2,10 @@ use std::{env, fs, io::Write, path::PathBuf};
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=frontend/dist");
+    println!(
+        "cargo:rustc-env=CLARISTRUCT_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("frontend_assets.rs");
     let mut generated = fs::File::create(out)?;
     writeln!(generated, "&[")?;

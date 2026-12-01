@@ -34,6 +34,7 @@ pub struct Definition {
     pub start: usize,
     pub end: usize,
     pub signature: String,
+    pub signature_start: usize,
     pub comment: Option<String>,
 }
 
@@ -100,6 +101,7 @@ pub fn analyze(files: &BTreeMap<String, File>, config: &Config) -> Knowledge {
                         start: symbol.span.line,
                         end: symbol.span.end_line,
                         signature: symbol.signature,
+                        signature_start: symbol.signature_start,
                         comment: symbol.docstring,
                     })
                     .collect();

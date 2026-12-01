@@ -6,18 +6,42 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Log {
+    #[serde(default = "project::schema_one")]
+    schema: u32,
     pub base: Option<String>,
     pub calls: Vec<Call>,
     pub check: Option<Check>,
     pub self_check: Option<Submission>,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            base: None,
+            calls: vec![],
+            check: None,
+            self_check: None,
+        }
+    }
+}
+
+pub fn parse(text: &str) -> Result<Log> {
+    let record: Log = serde_json::from_str(text)
+        .context("Invalid AI work record. Preserve it and repair before recording")?;
+    ensure!(
+        record.schema == 1,
+        "Unsupported AI work record schema. Use a compatible Claristruct version"
+    );
+    Ok(record)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,12 +55,16 @@ pub struct Call {
 
 #[derive(Serialize, Deserialize)]
 pub struct Check {
+    #[serde(default)]
+    tool_version: Option<String>,
     fingerprint: String,
     diagnostics: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Submission {
+    #[serde(default)]
+    tool_version: Option<String>,
     pub fingerprint: String,
     pub task_set: String,
     pub responses: BTreeMap<String, Answer>,
@@ -76,18 +104,33 @@ pub fn tasks(model: &Model) -> Tasks {
             focus: diagnostic.focus,
         });
     }
-    let files = model
-        .obligations
-        .iter()
-        .map(|item| item.path.as_str())
-        .filter(|p| *p != RECORD)
-        .collect::<BTreeSet<_>>();
-    if !files.is_empty() {
-        let scope = files.into_iter().collect::<Vec<_>>().join(", ");
-        tasks.push(Task { id:"changed-design".into(),question:"Do the changed files place decisions, contracts and validation in clear ownership boundaries? Identify essential implementation that lacks lecture coverage. Record unresolved decisions explicitly.".into(),path:scope,focus:None });
+    let mut changed = BTreeMap::<&str, (usize, usize, usize)>::new();
+    for item in model.obligations.iter().filter(|item| item.path != RECORD) {
+        let statistics = changed.entry(&item.path).or_default();
+        if item.side == "base" {
+            statistics.1 += 1;
+        } else if item.level == "key" {
+            statistics.0 += 1;
+        } else {
+            statistics.2 += 1;
+        }
     }
-    let task_set =
-        project::digest(&serde_json::to_vec(&(&model.base, &model.fingerprint, &tasks)).unwrap());
+    if !changed.is_empty() {
+        let scope = changed.keys().copied().collect::<Vec<_>>().join(", ");
+        let facts = changed.iter().map(|(path,(key,removed,ordinary))|
+            format!("{path}: {key} lecture-linked changes, {removed} removed lines, {ordinary} other obligations"))
+            .collect::<Vec<_>>().join("; ");
+        tasks.push(Task {id:"changed-design".into(),question:format!("{facts}. Which ordinary changes affect a documented decision or contract? Explain why their ownership and verification remain appropriate."),path:scope,focus:None});
+    }
+    let task_set = project::digest(
+        &serde_json::to_vec(&(
+            env!("CARGO_PKG_VERSION"),
+            &model.base,
+            &model.fingerprint,
+            &tasks,
+        ))
+        .unwrap(),
+    );
     Tasks {
         fingerprint: model.fingerprint.clone(),
         task_set,
@@ -116,6 +159,7 @@ pub fn record(
                     .is_some_and(|answer| !answer.response.trim().is_empty())),
             "Respond to every task and identify unresolved items"
         );
+        value.tool_version = Some(env!("CARGO_PKG_VERSION").into());
         for task in expected.tasks {
             value.responses.get_mut(&task.id).unwrap().path =
                 (task.id != "changed-design").then_some(task.path);
@@ -125,8 +169,7 @@ pub fn record(
     let path = project::safe_path(root, RECORD)?;
     fs::create_dir_all(path.parent().unwrap())?;
     let mut log: Log = if project::regular(&path)? {
-        serde_json::from_slice(&fs::read(&path)?)
-            .context("Invalid work record. Preserve it and repair before recording")?
+        parse(&fs::read_to_string(&path)?)?
     } else {
         Log::default()
     };
@@ -145,6 +188,7 @@ pub fn record(
     });
     if tool == "check" {
         log.check = Some(Check {
+            tool_version: Some(env!("CARGO_PKG_VERSION").into()),
             fingerprint: model.fingerprint.clone(),
             diagnostics: serde_json::to_value(
                 &model

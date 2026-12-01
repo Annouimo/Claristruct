@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { highlightedRows } from './highlight'
   import { onMount, tick } from 'svelte'
   import { contains, load, referencePath, render, rows, submit, tree } from './review'
   import type { Action, File, Focus, Folder, Obligation, Range, View } from './review'
 
+  let { onhome }: { onhome?: () => void } = $props()
   let view = $state<View>()
   let active = $state(0)
   let manual = $state<Range>()
@@ -137,7 +139,7 @@
     issue = ''
     try {
       view = await submit(view.token, action)
-      if (action.action === 'open') {
+      if (action.action === 'open' || action.action === 'refresh') {
         const first = view.model.foci.find(focus => focus.ranges.length) ?? view.model.foci[0]
         if (first) choose(first, true)
         else { active = 0; manual = undefined; extras = [] }
@@ -194,13 +196,27 @@
     return cross.length === 1 && !symbols?.length ? cross[0] : undefined
   }
 
+  const sourceTokens = new WeakMap<File, Partial<Record<'target' | 'base', ReturnType<typeof highlightedRows>>>>()
+  const filesByPath = $derived(new Map((model?.files ?? []).map(file => [file.path,file])))
+  function tokens(path: string, side: 'target' | 'base', line: number, original: string) {
+    const file = filesByPath.get(path)
+    let result: ReturnType<typeof highlightedRows>[number] | undefined
+    if (file) {
+      const cached = sourceTokens.get(file) ?? {}
+      sourceTokens.set(file,cached)
+      cached[side] ??= highlightedRows((side === 'target' ? file.after : file.before) ?? '',path)
+      result = cached[side][line - 1]
+    }
+    return result && result.map(item => item.text).join('') === original ? result : [{ text: original, kind: '', opaque: !path.endsWith('.py') }]
+  }
   function allowMark() { return Boolean(view?.writable && !view?.tag && !busy) }
 </script>
 
 {#snippet bar(items: Obligation[])}
-  {@const known = items.slice(0, 160)}
-  <span class="bar" aria-hidden="true">
-    {#each known as item (item.id)}<i class:confirmed={accepted.has(item.id)} class:priority={item.level === 'key'}></i>{/each}
+  {@const done = items.filter(item => accepted.has(item.id)).length}
+  <span class="bar" title={items.length ? (items.length - done) + ' 待审 · ' + done + ' 已确认' : '无应审变更'} aria-hidden="true">
+    {#if items.length > done}<i style:flex={items.length - done}></i>{/if}
+    {#if done}<i class="confirmed" style:flex={done}></i>{/if}
   </span>
 {/snippet}
 
@@ -210,9 +226,9 @@
     {#if item && allowMark()}
       <button class="num" aria-label={'确认或撤销第 ' + number + ' 行'} aria-pressed={accepted.has(item.id)} onclick={() => write({ action:'mark',ids:[item.id],accepted:!accepted.has(item.id) })}>{number}</button>
     {:else}<span class="num">{number}</span>{/if}
-    <code class="src">{#each text.split(/([A-Za-z_][A-Za-z0-9_]*)/g) as fragment, index}{@const target = index % 2 ? definition(file.path, fragment, number) : undefined}{#if target}<button class="symbol" title="查看同名语法定义（候选）" onclick={() => {
+    <code class="src">{#each tokens(file.path, file.after === null ? 'base' : 'target', number, text) as token}<span class={token.kind}>{#each token.text.split(/([\p{ID_Start}_][\p{ID_Continue}_]*)/gu) as fragment, index}{@const target = !token.opaque && index % 2 ? definition(file.path, fragment, number) : undefined}{#if target}<button class="symbol" title="查看同名语法定义（候选）" onclick={() => {
       extras = [...extras.filter(range => range.path !== target.path || range.start !== target.start), { path: target.path, start: target.start, end: target.start + target.signature.split('\n').length - 1 }]
-    }}>{fragment}</button>{:else}{fragment}{/if}{/each}</code>
+    }}>{fragment}</button>{:else}{fragment}{/if}{/each}</span>{/each}</code>
   </div>
 {/snippet}
 
@@ -244,7 +260,7 @@
             {#if allowMark()}
               <button class="num" aria-label={'确认或撤销' + (item.line ? '删除行 ' + item.line : '文件变化')} aria-pressed={accepted.has(item.id)} onclick={() => write({ action:'mark',ids:[item.id],accepted:!accepted.has(item.id) })}>{item.line ?? '·'}</button>
             {:else}<span class="num">{item.line ?? '·'}</span>{/if}
-            <code class="src">{item.side === 'base' ? '− ' : ''}{item.text}</code>
+            <code class="src">{#if item.side === 'base' && item.line !== null}− {#each tokens(item.path, 'base', item.line, item.text) as fragment}<span class={fragment.kind}>{fragment.text}</span>{/each}{:else}{item.text}{/if}</code>
           </div>
         {/each}
         {#if file.before === null && file.after === null && !items.length}<p class="identity">{file.identity}</p>{/if}
@@ -281,6 +297,7 @@
 
 <header class="top">
   <b>Claristruct / 审核文稿</b>
+  {#if onhome}<button onclick={onhome}>首页</button>{/if}
   {#if model && view}
     <code title={(model.base ?? '首次审核') + ' → ' + (model.target ?? model.fingerprint)}>{model.base?.slice(0, 7) ?? '首次审核'} → {model.target?.slice(0, 7) ?? '工作区'}</code>
     {#if model.base && !view.base_trusted && !view.static_site}<small>比较基准尚无审核标签</small>{/if}
@@ -292,6 +309,7 @@
         <button disabled={busy || !targetRef.trim()}>打开</button>
       </form>
       <button disabled={busy} onclick={() => write({ action:'open',target:'',worktree:true })}>工作区</button>
+      <button disabled={busy} onclick={() => write({ action: view?.changed ? 'refresh' : 'inspect' })}>{view.changed ? '刷新快照' : '检查快照'}</button>
       <button aria-expanded={showWork} onclick={() => showWork = !showWork}>AI 工作概览</button>
       {#if view.tag}<small role="status">{view.tag}</small>
       {:else if view.writable}<button disabled={busy || !!pending.length || integrity || !model.target || !view.base_trusted} onclick={finish}>确认完成</button>{/if}
@@ -299,6 +317,7 @@
   {/if}
 </header>
 
+{#if view?.changed}<p class="failure" role="status">来源已变化。当前快照可继续只读查看，刷新后可恢复仍有效的确认。</p>{/if}
 {#if issue}<div class="failure" role="alert">{issue}</div>{/if}
 {#if view && model}
   <main class="layout" class:nomotion={!motion}>
@@ -308,9 +327,9 @@
         <section class="work">
           <h2>AI 工作概览</h2>
           <p>{!work ? '当前快照没有 AI 工作记录。' : workMissing ? '检查或自查回应缺失。' : '记录已随项目提供。'}</p>
-          {#if work?.check}<p>检查{work.check.fingerprint === model.fingerprint && work.base === model.base ? '对应当前快照' : '已过期'}</p>{/if}
+          {#if work?.check}<p>检查{work.check.tool_version === view.tool_version && work.check.fingerprint === model.fingerprint && work.base === model.base ? '对应当前快照' : '已过期'}</p>{/if}
           {#if work?.self_check}
-            <p>自查{work.self_check.fingerprint === model.fingerprint && work.base === model.base ? '对应当前快照' : '已过期'}</p>
+            <p>自查{work.self_check.tool_version === view.tool_version && work.self_check.fingerprint === model.fingerprint && work.base === model.base ? '对应当前快照' : '已过期'}</p>
             {#each Object.values(work.self_check.responses ?? {}) as answer}
               <p>{answer.handoff ? '待人工判断 · ' : ''}{answer.response}</p>
             {/each}
