@@ -213,6 +213,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         git(path, &["init", "-q"]).unwrap();
+        // Preserve fixture bytes regardless of Git for Windows or user EOL settings.
+        git(path, &["config", "core.autocrlf", "false"]).unwrap();
+        fs::write(path.join(".git/info/attributes"), "* -text\n").unwrap();
         git(path, &["config", "user.email", "test@example.com"]).unwrap();
         git(path, &["config", "user.name", "Claristruct test"]).unwrap();
         dir
