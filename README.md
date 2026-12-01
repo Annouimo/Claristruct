@@ -30,3 +30,17 @@ Claristruct 是可扩展的知识表达、组织、验证与转换基础设施�
 两个相互补充的实践对象是 [electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真和 Claristruct 自身。通过它们的知识管理提炼、验证和修正通用方法；基础设施成熟后逐步用于管理自身，不要求从第一版即实现自举。验收以人能否在保持必要保障与学习目标的前提下减少重复认知劳动，以及人与 AI 能否更低成本地定位、理解、修改、验证知识为依据。理论推演必须回到真实工程比较收益与成本；不以形式化比例、抽象完备性、功能数量或页面效果代替。
 
 仅在对应作用域维护当前有效知识；历史由 Git 保存。研究候选不等于已确定规范，不构成开发授权。
+
+## 首版运行
+
+首版是由 Git diff 驱动的工程阅读器。当前产品与施工规范以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为准。启动、AI 工作流、静态构建和 PIC 验证见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+
+### 安装与离线帮助
+
+正式安装包将通过 [GitHub Releases](https://github.com/Annouimo/Claristruct/releases) 提供。当前开发分支可按 [开发说明](DEVELOPMENT.md) 从源码构建内嵌 UI 的二进制。发布后可直接下载、校验 SHA256，或运行对应平台的安装脚本。
+
+可把下面这段交给 Agent。目标平台没有已发布的产物时，按开发说明构建。
+
+> Install Claristruct from https://github.com/Annouimo/Claristruct following its official installation instructions, then run `claristruct doctor` to verify the installation.
+
+运行 `claristruct guide --agent` 可离线查看当前版本的 AI 工作流、JSON 输入和人工决策边界。安装程序和初始化工程是两个独立操作。
