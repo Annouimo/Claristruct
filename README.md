@@ -24,7 +24,7 @@ Claristruct 是可扩展的知识表达、组织、验证与转换基础设施�
 
 ## 阅读入口
 
-- [PRODUCT.md](PRODUCT.md)：当前研究方向、候选模型、继承的阅读与版本设计、实验依据；接续研究从 [当前研究入口](PRODUCT.md#8-当前研究入口新阶段交接) 开始。
+- [PRODUCT.md](PRODUCT.md)：当前研究方向、候选模型、继承的阅读与版本设计、实验依据；接续研究从 [当前研究入口](PRODUCT.md#8-当前研究入口实践归纳) 开始。
 - [EXPERIENCE.md](EXPERIENCE.md)：可迁移的知识管理和 AI 协作工程经验。
 
 两个相互补充的实践对象是 [electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真和 Claristruct 自身。通过它们的知识管理提炼、验证和修正通用方法；基础设施成熟后逐步用于管理自身，不要求从第一版即实现自举。验收以人能否在保持必要保障与学习目标的前提下减少重复认知劳动，以及人与 AI 能否更低成本地定位、理解、修改、验证知识为依据。理论推演必须回到真实工程比较收益与成本；不以形式化比例、抽象完备性、功能数量或页面效果代替。
