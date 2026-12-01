@@ -1,0 +1,44 @@
+name: Publish v0.1.0 (one-time tag correction)
+on:
+  push:
+    branches: ['release/v0.1.0-publish']
+    paths: ['.github/workflows/publish-v0.1.0-once.yml']
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: publish-v0.1.0-once
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == 'Annouimo/Claristruct'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 337a0d75cd6cc72154566cd0325a1e858eed5e96
+          fetch-depth: 0
+      - name: Correct unpublished tag and dispatch validated distribution workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: 337a0d75cd6cc72154566cd0325a1e858eed5e96
+          OLD_TAG: dc35ace2f7530c26955e381178e9d114518e4671
+          OLD_COMMIT: 0241aeee6f5d3c510f553badec7f93be77f6de52
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$TARGET"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git rev-parse HEAD^{tree})" = e4ee0b65a80c7726eb029803e4265a16ac12d3a9
+          test "$(git rev-parse v0.1.0)" = "$OLD_TAG"
+          test "$(git rev-parse 'v0.1.0^{commit}')" = "$OLD_COMMIT"
+          test "$(git ls-remote origin refs/tags/v0.1.0 | cut -f1)" = "$OLD_TAG"
+          releases="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "v0.1.0") | .id')"
+          test -z "$releases"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' tag -fa v0.1.0 "$TARGET" -m 'Claristruct v0.1.0'
+          git push --force-with-lease=refs/tags/v0.1.0:"$OLD_TAG" origin refs/tags/v0.1.0
+          test "$(git ls-remote origin 'refs/tags/v0.1.0^{}' | cut -f1)" = "$TARGET"
+          # A push using GITHUB_TOKEN does not trigger a tag-push workflow.
+          # Explicit workflow_dispatch is supported and runs at the corrected tag.
+          gh workflow run distribution.yml --ref v0.1.0
