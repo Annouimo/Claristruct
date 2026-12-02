@@ -6,27 +6,34 @@ export type Range = { path: string; start: number; end: number }
 export type Kind = 'title' | 'text' | 'interface' | 'document' | 'interactive' | 'code' | 'resource' | 'reference' | 'import' | 'next' | 'record'
 export type Field = { name: string; label: string; kind: Kind; display: boolean; items: Item[] }
 export type Item = { type: 'text'; text: string } | { type: 'object'; path: string } |
-  { type: 'external'; id: string } | { type: 'file'; path: string; range: Range | null } |
+  { type: 'external'; id: string } | { type: 'file'; path: string; range: Range | null; selector?: string | null } |
   { type: 'record'; fields: Field[] }
 export type Knowledge = { path: string; parent: string | null; title: string; interface: string | null; fields: Field[] }
 export type External = { title: string; scope: string; source: string | null }
+export type SchemaField = {
+  name: string; type: Kind; label: string | null; description: string | null
+  required: boolean; multiple: boolean; display: boolean; fields: SchemaField[]
+}
+export type Document = { title: string; path: string; resources?: string[] }
 export type Workspace = {
-  schema: { title: string | null; fields: unknown[]; external: Record<string, External> } | null
+  schema: { title: string | null; fields: SchemaField[]; external: Record<string, External>; documents?: Document[] } | null
   objects: Record<string, Knowledge>; order: string[]; order_valid: boolean
   references: Record<string, { object: string; field: string; range: Range | null }[]>
   coverage: Record<string, { owner: string | null; category: string; via: string | null }>
   dependencies: { source: string; line: number; import: string; target: string | null; owner: string | null; status: string }[]
   diagnostics: Diagnostic[]
+  checks?: Record<string, "passed" | "not_run" | "error" | "warning" | "unknown">
 }
 export type Change = { id: string; path: string; side: 'target' | 'base' | 'metadata'; line: number | null; text: string; target_anchor: number | null; category: 'associated' | 'unassociated' | 'excluded'; objects: string[] }
+export type KnowledgeChange = { kind: "object" | "schema" | "document" | "external"; key: string; title: string; status: "added" | "removed" | "modified"; fields: string[] }
 export type Definition = Range & { name: string; signature: string; comment: string | null }
 export type File = { path: string; before: string | null; after: string | null; identity: string; excluded: boolean; present_before: boolean; present_after: boolean; image_before: string | null; image_after: string | null }
-export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; path: string; detail: string; focus: number | null }
+export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; path: string; detail: string; focus: number | null; category?: string; field?: string | null }
 export type Side = 'base' | 'target'
 export type View = { token: string; static_site: boolean; changed: boolean; repository: string; tool_version: string; mdx?: Record<string, Partial<Record<Side, string>>>; model: {
   title: string; base: string | null; target: string | null; fingerprint: string; base_fingerprint: string | null; files: File[];
   workspace_prefix: string; workspace: Workspace; baseline_workspace: Workspace | null;
-  changes: Change[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
+  changes: Change[]; knowledge_changes?: KnowledgeChange[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
   labels: Record<string, Range>; base_labels: Record<string, Range>; base_definitions: Record<string, Definition[]>;
   base_selection: string; target_selection: string; base_strategy: string;
   refs: { id: string; subject: string; names: string }[]; renames: [string, string][];
@@ -82,8 +89,8 @@ export function changedSpan(text: string, other: string): [number, number] {
 
 // Mark text only when the already-sanitized rendered blocks have the same
 // structure. A changed formula, link target or code block keeps the full block.
-export function renderChanged(markdown: string, comparison: string) {
-  const html = render(markdown)
+export function renderChanged(markdown: string, comparison: string, image?: (src: string) => string | undefined) {
+  const html = render(markdown, image)
   const parse = (text: string) => new DOMParser().parseFromString(text, 'text/html').body
   const body = parse(html)
   const other = parse(render(comparison))
@@ -112,15 +119,17 @@ export function renderChanged(markdown: string, comparison: string) {
 
 export function referencePath(document: string, raw: string) {
   try {
+    const repo = document.startsWith('repo:/')
+    if (repo) document = document.slice(6)
     const [relative, label] = raw.split('#', 2).map(decodeURIComponent)
     if (relative.startsWith('/') || relative.includes('\\') || relative.includes(':')) return undefined
-    if (!relative) return { path: document, label }
+    if (!relative) return { path: (repo ? 'repo:/' : '') + document, label }
     const parts = document.split('/').slice(0, -1)
     for (const part of relative.split('/')) {
       if (part === '..') { if (!parts.length) return undefined; parts.pop() }
       else if (part !== '.' && part) parts.push(part)
     }
-    return { path: parts.join('/'), label }
+    return { path: (repo ? 'repo:/' : '') + parts.join('/'), label }
   } catch {
     return undefined
   }
@@ -153,4 +162,51 @@ export function rows(text: string | null) {
 
 export function contains(range: Range, line: number) {
   return range.start <= line && line <= range.end
+}
+
+export const schemaNode = 'workspace:schema'
+export const documentNode = (path: string) => 'document:' + path
+export const externalNode = (id: string) => 'external:' + id
+export type NavNode = { id: string; title: string; children: NavNode[] }
+
+export function directory(workspace: Workspace | null | undefined): NavNode[] {
+  if (!workspace?.schema) return []
+  const branches: NavNode[] = [
+    { id: 'branch:workspace', title: '工作区', children: [
+      { id: schemaNode, title: '工作区规范', children: [] },
+      ...(workspace.schema.documents ?? []).map(doc => ({ id: documentNode(doc.path), title: doc.title, children: [] })),
+    ] },
+    { id: 'branch:research', title: '研究知识', children: [] },
+    { id: 'branch:external', title: '外部知识', children: Object.entries(workspace.schema.external)
+      .map(([id, value]) => ({ id: externalNode(id), title: value.title, children: [] })) },
+  ]
+  const objects = new Map(workspace.order.map(id => [id, { id, title: workspace.objects[id]?.title ?? id, children: [] } as NavNode]))
+  for (const [id, node] of objects) {
+    const parent = objects.get(workspace.objects[id]?.parent ?? '')
+    ;(parent ?? branches[1]).children.push(node)
+  }
+  return branches
+}
+
+export function descriptor(path: string) { return path === '.' ? 'knowledge.toml' : path + '/knowledge.toml' }
+
+export function fieldLine(text: string | undefined, name: string | undefined) {
+  if (!text || !name) return undefined
+  const field = name.split('.').at(-1)
+  const matches = rows(text).flatMap((line, index) => {
+    const key = line.split('=', 1)[0].trim()
+    return [field, '"' + field + '"', "'" + field + "'"].includes(key) && line.includes('=') ? [index + 1] : []
+  })
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+export function comparableField(field: Field) {
+  const clean = (value: Field): unknown => ({
+    name: value.name, kind: value.kind, items: value.items.map(item => {
+      if (item.type === 'file') return { type: item.type, path: item.path, selector: item.selector }
+      if (item.type === 'record') return { type: item.type, fields: item.fields.map(clean) }
+      return item
+    }),
+  })
+  return JSON.stringify(clean(field))
 }

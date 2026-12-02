@@ -2,7 +2,7 @@ import { highlightedRows } from './highlight'
 import { changedSpan, rows, type Change, type File } from './reader'
 
 type Fragment = ReturnType<typeof highlightedRows>[number][number]
-type Line = { side: 'base' | 'target'; number: number; change?: Change; fragments: (Fragment & { edited?: boolean })[] }
+type Line = { side: 'base' | 'target'; number: number; oldNumber?: number; change?: Change; fragments: (Fragment & { edited?: boolean })[] }
 
 const cache = new WeakMap<File, { base: Fragment[][]; target: Fragment[][] }>()
 
@@ -46,12 +46,12 @@ export function codeRows(file: File, changes: Change[], show: (side: 'base' | 't
     }
   }
   const targetRows = rows(file.after)
-  let paired = new Map<number, Change>()
-  const add = (side: Line['side'], number: number, text: string, change?: Change, other?: Change) => {
-    if (!show(side, number)) return
+  let oldNumber = 1
+  const add = (side: Line['side'], number: number, text: string, change?: Change, other?: Change, previous?: number) => {
+    if (!show(side, number) && (previous === undefined || !show('base', previous))) return
     const fragments = syntax[side][number - 1] ?? [{ text, kind: '', opaque: !file.path.endsWith('.py') }]
     output.push({
-      side, number, change,
+      side, number, change, oldNumber: previous,
       fragments: other && change ? mark(fragments, changedSpan(text, other.text)) : fragments,
     })
   }
@@ -61,17 +61,18 @@ export function codeRows(file: File, changes: Change[], show: (side: 'base' | 't
     return output
   }
   for (let number = 1; number <= targetRows.length + 1; number++) {
-    const removed = removals.get(number)
-    if (removed?.length) {
-      paired = new Map()
-      removed.forEach((change, index) => {
-        const newLine = number + index
-        const replacement = additions.get(newLine)
-        if (replacement) paired.set(newLine, change)
-        add('base', change.line!, change.text, change, replacement)
-      })
+    const removed = removals.get(number) ?? []
+    const replacement = removed.length === 1 && additions.has(number) && !additions.has(number + 1)
+      ? additions.get(number) : undefined
+    for (const change of removed) {
+      add('base', change.line!, change.text, change, replacement)
+      oldNumber = change.line! + 1
     }
-    if (number <= targetRows.length) add('target', number, targetRows[number - 1], additions.get(number), paired.get(number))
+    if (number <= targetRows.length) {
+      const added = additions.get(number)
+      const previous = !added && file.present_before && file.before !== null ? oldNumber++ : undefined
+      add('target', number, targetRows[number - 1], added, replacement ? removed[0] : undefined, previous)
+    }
   }
   if (!file.present_after && !changes.length) rows(file.before).forEach((text, index) => add('base', index + 1, text))
   return output

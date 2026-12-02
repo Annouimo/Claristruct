@@ -174,3 +174,27 @@ small { color:var(--muted) }
   .knowledge-directory h2 { width:100%; margin:2px 0 }
   .knowledge-directory > button { width:auto; padding-inline:7px !important }
 }
+
+.hljs-attr,.hljs-attribute,.hljs-section,.hljs-property { color:var(--syntax-name) }
+.hljs-meta,.hljs-selector-tag,.hljs-tag { color:var(--syntax-key) }
+.hljs-link,.hljs-regexp { color:var(--syntax-string) }
+.code-line:focus-within { outline:1px solid var(--border); outline-offset:-1px }
+.page-controls { display:none }
+@media (max-width:760px), (pointer:coarse) {
+  .page-controls { display:flex; position:fixed; inset:auto 0 0; z-index:2; background:var(--panel); margin:0; padding:8px; gap:4px; }
+  .knowledge-sheet { padding-bottom:8rem; }
+}
+.navigation-tree { list-style:none; padding-inline-start:12px; margin:0 }
+.knowledge-directory > .navigation-tree { padding-inline-start:0 }
+.navigation-node { display:flex; align-items:flex-start; gap:2px }
+.knowledge-directory .navigation-node button { width:auto; }
+.knowledge-directory .navigation-node button:not(.tree-toggle) { min-width:0; flex:1; overflow-wrap:anywhere; }
+.knowledge-directory .navigation-node .tree-toggle { flex:0 0 24px; text-align:center }
+.tree-heading { font-weight:650 }
+.schema-fields dt { margin-block-start:12px }
+.schema-fields dd { margin-inline-start:1rem }
+.field-change { color:var(--blue) }
+.code-line.comparison-line { grid-template-columns:18px 40px 40px minmax(max-content,1fr) }
+.knowledge-directory .navigation-node button.current { background:var(--selection); color:var(--blue) }
+.knowledge-directory .navigation-node button { text-align:left }
+@media (max-width:760px) { .knowledge-directory > .navigation-tree { width:100% } }

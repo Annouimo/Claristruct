@@ -1,18 +1,39 @@
 import hljs from 'highlight.js/lib/core'
 import python from 'highlight.js/lib/languages/python'
 
+import ini from 'highlight.js/lib/languages/ini'
+import markdown from 'highlight.js/lib/languages/markdown'
+import javascript from 'highlight.js/lib/languages/javascript'
+import typescript from 'highlight.js/lib/languages/typescript'
+import json from 'highlight.js/lib/languages/json'
+
 hljs.registerLanguage('python', python)
+hljs.registerLanguage('ini', ini)
+hljs.registerLanguage('javascript', javascript)
+hljs.registerLanguage('typescript', typescript)
+hljs.registerLanguage('markdown', markdown)
+hljs.registerLanguage('json', json)
+
+const languages: Record<string, string> = {
+  py: 'python', python: 'python', toml: 'ini', ini: 'ini',
+  md: 'markdown', markdown: 'markdown', mdx: 'markdown',
+  js: 'javascript', jsx: 'javascript', mjs: 'javascript', javascript: 'javascript',
+  ts: 'typescript', tsx: 'typescript', mts: 'typescript', typescript: 'typescript', json: 'json',
+}
+
+export const languageFor = (path: string) => languages[path.split('.').at(-1)?.toLowerCase() ?? '']
 
 export function highlight(text: string, language: string) {
-  if (language !== 'python' && language !== 'py') return ''
-  return hljs.highlight(text, { language: 'python', ignoreIllegals: true }).value
+  const grammar = languages[language.toLowerCase()]
+  return grammar ? hljs.highlight(text, { language: grammar, ignoreIllegals: true }).value : ''
 }
 
 type Fragment = { text: string; kind: string; opaque: boolean }
 
 export function highlightedRows(text: string, path: string): Fragment[][] {
-  if (!path.endsWith('.py') || !text) return []
-  const html = highlight(text, 'python')
+  const grammar = languageFor(path)
+  if (!grammar || !text) return []
+  const html = highlight(text, grammar)
   const root = new DOMParser().parseFromString(html, 'text/html').body
   const rows: Fragment[][] = [[]]
   function consume(node: Node, kind = '', opaque = false) {
