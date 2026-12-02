@@ -31,7 +31,14 @@
   const order = $derived(workspace?.order ?? [])
   let workspaceMenuOpen = $state(false)
   const currentCommit = $derived(side === 'base' ? model?.base_commit : model?.target_commit)
-  const checkState = $derived(workspace?.diagnostics.some(item => item.level === 'error') ? 'error' : workspace?.diagnostics.some(item => item.level === 'unknown') ? 'unknown' : workspace?.diagnostics.some(item => item.level === 'warning') ? 'warning' : !workspace?.schema || Object.values(workspace?.checks ?? {}).some(status => status === 'not_run' || status === 'unknown' || status === 'error') ? 'unknown' : 'passed')
+  const checkState = $derived.by(() => {
+    const statuses = Object.values(workspace?.checks ?? {})
+    const diagnostics = workspace?.diagnostics ?? []
+    if (statuses.includes('error') || diagnostics.some(item => item.level === 'error')) return 'error'
+    if (!workspace?.schema || !statuses.length || statuses.some(status => status === 'not_run' || status === 'unknown') || diagnostics.some(item => item.level === 'unknown')) return 'unknown'
+    if (statuses.includes('warning') || diagnostics.some(item => item.level === 'warning')) return 'warning'
+    return 'passed'
+  })
   const checkText = { error: '检查有错误', unknown: '检查未完成', warning: '检查有警告', passed: '检查' }
   let lastResearch = $state('')
   let lastResearchScroll = 0
@@ -73,7 +80,11 @@
   function openChange(change: KnowledgeChange) {
     const useSide = change.status === 'removed' ? 'base' : change.status === 'added' ? 'target' : side
     choose(changeNode(change), useSide)
-    if (change.kind === 'object') void tick().then(() => article?.querySelector('.field-change, .diff-add, .diff-remove')?.scrollIntoView({block:'center'}))
+    if (change.kind === 'object') void tick().then(() => {
+      // Prefer the actual changed leaf or source row, not an enclosing modified record.
+      const first = article?.querySelector('.change-added, .change-removed, .change-unknown, .change-modified:not(:has(> .knowledge-record)), .diff-add, .diff-remove')
+      first?.scrollIntoView({block:'center'})
+    })
   }
   const objectChanges = $derived(model?.changes.filter(change => change.objects.includes(selected)) ?? [])
 
@@ -97,6 +108,25 @@
     location.assign(root + (path ? path + '/' : '') + location.hash)
   }
 
+  // A matched item is a better reading anchor than an absolute scroll offset.
+  // Do not guess a corresponding record when comparison data is absent or ambiguous.
+  function readingAnchor() {
+    if (!article) return undefined
+    const top = article.getBoundingClientRect().top
+    const candidates = Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]'))
+      .filter(element => !element.querySelector('[data-item-path]') && element.getBoundingClientRect().bottom > top + 4)
+    const element = candidates[0]
+    if (!element?.dataset.itemPath) return undefined
+    const path = JSON.parse(element.dataset.itemPath) as string[]
+    const mapped: string[] = []
+    const matches = model?.item_comparisons?.[side]?.[selected]
+    for (let length = 2; length <= path.length; length += 2) {
+      const entry = matches?.[JSON.stringify(path.slice(0, length))]
+      if (entry?.counterpart == null || entry.status === 'unknown') break
+      mapped.push(path[length - 2], String(entry.counterpart))
+    }
+    return mapped.length ? {path: JSON.stringify(mapped), offset: element.getBoundingClientRect().top - top} : undefined
+  }
   function choose(path: string, useSide: Side = side) {
     workspaceMenuOpen = false
     const ws = useSide === 'target' ? model?.workspace : model?.baseline_workspace
@@ -107,11 +137,17 @@
     const switching = useSide !== side && path === selected
     const returning = selected.includes(':') && path === lastResearch
     const scroll = article?.scrollTop ?? 0
+    const anchor = switching ? readingAnchor() : undefined
     selected = path || ws?.order[0] || ''
     side = useSide
     reveal()
     history.pushState(null, '', '#' + new URLSearchParams({ object: selected, side }))
-    if (switching || returning) void tick().then(() => article?.scrollTo({top: returning ? lastResearchScroll : scroll}))
+    if (switching || returning) void tick().then(() => {
+      if (!article) return
+      const element = anchor && Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]')).find(item => item.dataset.itemPath === anchor.path)
+      if (element && anchor) article.scrollTop += element.getBoundingClientRect().top - article.getBoundingClientRect().top - anchor.offset
+      else article.scrollTo({top: returning ? lastResearchScroll : scroll})
+    })
     else article?.scrollTo({ top: 0 })
     if (dialog?.open) dialog.close()
   }
@@ -508,7 +544,10 @@
         class:change-unknown={matching?.status === 'unknown'}
         data-item-path={JSON.stringify(itemPath)}
         title={matching?.status === 'added' ? (side === 'target' ? '新增' : '仅在基准') : matching?.status === 'modified' ? '修改' : undefined}>
-      {#if matching?.status === 'unknown'}<small class="comparison-note">无法唯一匹配 · 请对照完整版本</small>{/if}
+      {#if matching?.status === 'unknown'}<small class="comparison-note">无法唯一匹配 · 请对照完整版本</small>
+      {:else if matching?.status === 'added' || matching?.status === 'modified'}
+        <span class="sr-only">{matching.status === 'modified' ? '修改' : side === 'target' ? '新增' : '仅在基准'}</span>
+      {/if}
       {#if item.type === 'text'}
         {#if field.label !== field.name}<h3 class="field-label">{field.label}</h3>{/if}
         <div class="prose" class:object-interface={field.kind === 'interface'}>{@html matching?.status === 'modified' && counterpart?.type === 'text' ? renderChanged(item.text, counterpart.text) : render(item.text)}</div>
@@ -594,8 +633,11 @@
 {/snippet}
 
 {#snippet documentBody(path: string)}
+  {@const current = source(path)}
+  {@const previous = source(path, side === 'base' ? 'target' : 'base')}
+  {@const documentChanged = current !== previous && previous !== undefined && current !== undefined}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="prose" onclick={event => {
+  <div class="prose document-prose" class:document-changed={documentChanged} onclick={event => {
     const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-reference]')
     if (link) { event.preventDefault(); nativeLink(path, link.dataset.reference ?? '') }
   }}>
