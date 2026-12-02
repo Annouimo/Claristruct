@@ -1,6 +1,6 @@
 [package]
 name = "claristruct"
-version = "0.2.0-alpha.7.repository-reader"
+version = "0.2.0-alpha.8"
 edition = "2024"
 publish = false
 
