@@ -29,7 +29,10 @@
   const activeDocument = $derived(workspace?.schema?.documents?.find(doc => documentNode(doc.path) === selected))
   const activeExternal = $derived(selected.startsWith('external:') ? workspace?.schema?.external[selected.slice(9)] : undefined)
   const order = $derived(workspace?.order ?? [])
-  const workspaceNode = 'workspace:overview'
+  let workspaceMenuOpen = $state(false)
+  const currentCommit = $derived(side === 'base' ? model?.base_commit : model?.target_commit)
+  const checkState = $derived(workspace?.diagnostics.some(item => item.level === 'error') ? 'error' : workspace?.diagnostics.some(item => item.level === 'unknown') ? 'unknown' : workspace?.diagnostics.some(item => item.level === 'warning') ? 'warning' : !workspace?.schema || Object.values(workspace?.checks ?? {}).some(status => status === 'not_run' || status === 'unknown' || status === 'error') ? 'unknown' : 'passed')
+  const checkText = { error: '检查有错误', unknown: '检查未完成', warning: '检查有警告', passed: '检查' }
   let lastResearch = $state('')
   let lastResearchScroll = 0
   const numbers = $derived.by(() => {
@@ -79,7 +82,7 @@
     side = hash.get('side') === 'base' && !!view?.model.base ? 'base' : 'target'
     const path = hash.get('object')
     const ws = side === 'target' ? view?.model.workspace : view?.model.baseline_workspace
-    selected = path ?? ws?.order[0] ?? (ws?.schema ? schemaNode : '')
+    selected = path === 'workspace:overview' ? (ws?.order[0] ?? schemaNode) : path ?? ws?.order[0] ?? (ws?.schema ? schemaNode : '')
     reveal()
   }
   onMount(() => {
@@ -95,6 +98,7 @@
   }
 
   function choose(path: string, useSide: Side = side) {
+    workspaceMenuOpen = false
     const ws = useSide === 'target' ? model?.workspace : model?.baseline_workspace
     if (!selected.includes(':') && path.includes(':')) {
       lastResearch = selected
@@ -129,7 +133,8 @@
     if (path) choose(path)
   }
   function key(event: KeyboardEvent) {
-    if (dialog?.open || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey ||
+    if (event.key === 'Escape' && workspaceMenuOpen) { workspaceMenuOpen = false; return }
+    if (workspaceMenuOpen || dialog?.open || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey ||
       (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, a, iframe, .code-window, [contenteditable]'))) return
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
     event.preventDefault()
@@ -156,6 +161,7 @@
       side === 'base' ? item.range : alternate, true)
   }
   async function show(value: NonNullable<typeof panel>) {
+    workspaceMenuOpen = false
     if (dialog?.open && panel) backStack.push({ panel: $state.snapshot(panel), scroll: content?.scrollTop ?? 0 })
     panel = value
     await tick()
@@ -263,17 +269,44 @@
 {#if view && model}
   <header class="reader-bar">
     {#if onhome}<button onclick={onhome} aria-label="启动首页">‹ 首页</button>{/if}
-    <button class="project-name" onclick={() => choose(workspaceNode)}>{model.title}</button>
-    <button class="version-title" onclick={() => choose('workspace:versions')} title={model.target ?? ''}>{model.target_commit?.title ?? '目标版本'}</button>
-    {#if choices.length > 1}
-      <select aria-label="比较基准" value={currentFolder} onchange={event => selectComparison(event.currentTarget.value)}>
-        {#each choices as choice}<option value={choice.path}>{choice.commit?.title ?? '空基准'}{choice.base ? ' · ' + choice.base.slice(0, 7) : ''}</option>{/each}
-      </select>
-    {/if}
+    <details class="workspace-menu" bind:open={workspaceMenuOpen}>
+      <summary class="project-name">{model.title}<span class="menu-caret" aria-hidden="true">⌄</span></summary>
+      <div class="workspace-menu-content">
+        <button onclick={() => choose('workspace:versions')}>版本信息</button>
+        <button onclick={() => choose(schemaNode)}>组织规范</button>
+        {#each workspace?.schema?.documents ?? [] as doc}
+          <button onclick={() => choose(documentNode(doc.path))}>{doc.title}</button>
+        {/each}
+        {#if Object.keys(workspace?.schema?.external ?? {}).length}
+          <p class="menu-heading">外部知识</p>
+          {#each Object.entries(workspace?.schema?.external ?? {}) as [id, item]}
+            <button onclick={() => choose(externalNode(id))}>{item.title}</button>
+          {/each}
+        {/if}
+        <div class="menu-secondary">
+          <button onclick={() => show({type:'files'})}>原始文件</button>
+          <button onclick={() => show({type:'help'})}>帮助</button>
+        </div>
+      </div>
+    </details>
+    <div class="version-controls">
+      <button class="version-title" onclick={() => choose('workspace:versions')} title={currentCommit?.id ?? ''}>
+        <span class="version-role" class:base-role={side === 'base'}>{side === 'base' ? '基准' : '目标'}</span>
+        <span class="version-subject">{currentCommit?.title ?? (side === 'base' ? '空基准' : '未知提交')}</span>
+        <span class="menu-caret" aria-hidden="true">›</span>
+      </button>
+      {#if choices.length > 1}
+        <select aria-label="比较基准" title="切换已构建的比较基准" value={currentFolder} onchange={event => selectComparison(event.currentTarget.value)}>
+          {#each choices as choice}<option value={choice.path}>{choice.commit?.title ?? '空基准'}{choice.base ? ' · ' + choice.base.slice(0, 7) : ''}</option>{/each}
+        </select>
+      {/if}
+      {#if model.base}<button class="version-switch" aria-pressed={side === 'base'} onclick={() => choose(selected, side === 'base' ? 'target' : 'base')}>{side === 'base' ? '返回目标' : '查看基准'}</button>{/if}
+    </div>
     <span class="bar-spacer"></span>
-    <button aria-pressed={side === 'base'} disabled={!model.base} onclick={() => choose(selected, side === 'base' ? 'target' : 'base')}>{side === 'base' ? '返回目标' : '查看基准'}</button>
-    <button onclick={() => show({ type: 'changes' })}>变更</button>
-    <button onclick={() => show({ type: 'checks' })}>{workspace?.diagnostics.some(item => item.level === 'error') ? '检查有错误' : workspace?.diagnostics.some(item => item.level === 'unknown') ? '检查未完成' : '检查'}</button>
+    <div class="global-actions">
+      <button onclick={() => show({ type: 'changes' })}>变更</button>
+      <button class="check-status" data-status={checkState} onclick={() => show({ type: 'checks' })}>{checkText[checkState]}</button>
+    </div>
   </header>
   {#if error}<p class="message error" role="alert">{error}</p>{/if}
   <main class="knowledge-workspace">
@@ -281,48 +314,47 @@
       {#if workspace && !workspace.order_valid && workspace.schema}<p class="message">阅读链无效。以下按目录位置展示。</p>{/if}
       {@render navigation(branches)}
     </nav>
-    <article class="knowledge-page manuscript" aria-label="知识对象" bind:this={article}>
+    <article class="knowledge-page manuscript" class:snapshot-base={side === 'base'} aria-label="知识对象" bind:this={article}>
       <div class="knowledge-sheet">
         {#if object}
           <header class="object-title">
-            <h1>{numbers.get(selected) ? numbers.get(selected) + ' ' : ''}{object.title}</h1>
-            <button onclick={() => show({ type: 'file', path: descriptor(selected) })}>原文</button>
+            <h1>{#if numbers.get(selected)}<span class="object-number">{numbers.get(selected)}</span>{/if}{object.title}</h1>
+            <button class="quiet-action" onclick={() => show({ type: 'file', path: descriptor(selected) })}>原文</button>
           </header>
           {@render fieldList(object.fields, false, otherObject?.fields)}
-        {:else if selected === workspaceNode || selected === 'workspace:versions'}
-          <button onclick={() => choose(lastResearch || order[0] || '')}>返回研究知识</button>
-          {#if selected === 'workspace:versions'}
-            <h1>版本</h1>
-            {#each [{label:'目标', commit:model.target_commit}, {label:'基准', commit:model.base_commit}] as version}
-              <h2>{version.label} · {version.commit?.title ?? '空基准'}</h2>
-              {#if version.commit}
-                <p>{version.commit.author} · <time>{version.commit.time}</time></p>
-                <p><code>{version.commit.id}</code> <button onclick={() => navigator.clipboard.writeText(version.commit?.id ?? '')}>复制 SHA</button></p>
-                <pre class="commit-message">{version.commit.message}</pre>
-                {#if version.commit.tags.length}<p>标签 {version.commit.tags.join('、')}</p>{/if}
-                <p>父提交 {version.commit.parents.join('、') || '无'}</p>
-              {/if}
+        {:else if selected === 'workspace:versions'}
+          <button class="return-link" onclick={() => choose(lastResearch || order[0] || '')}>‹ 返回研究知识</button>
+          <h1>版本信息</h1>
+          <div class="version-details">
+            {#each [{label:'目标', commit:model.target_commit, active:side === 'target'}, {label:'基准', commit:model.base_commit, active:side === 'base'}] as version}
+              <section class="commit-detail">
+                <div class="commit-heading">
+                  <span class="version-role">{version.label}</span>
+                  {#if version.active}<small class="current-version">当前阅读</small>{/if}
+                </div>
+                <h2>{version.commit?.title ?? '空基准'}</h2>
+                {#if version.commit}
+                  <p class="commit-meta">{version.commit.author} · <time>{version.commit.time}</time></p>
+                  <pre class="commit-message">{version.commit.message}</pre>
+                  <dl class="commit-facts">
+                    <dt>SHA</dt><dd><code>{version.commit.id}</code><button class="quiet-action" onclick={() => navigator.clipboard.writeText(version.commit?.id ?? '')}>复制</button></dd>
+                    {#if version.commit.tags.length}<dt>标签</dt><dd>{version.commit.tags.join('、')}</dd>{/if}
+                    <dt>父提交</dt><dd>{#each version.commit.parents as parent}<code>{parent}</code>{:else}无{/each}</dd>
+                  </dl>
+                {/if}
+              </section>
             {/each}
-            <p>Claristruct {view.tool_version}</p>
-            <button onclick={() => show({type:'changes'})}>变更索引</button>
-          {:else}
-            <h1>{model.title}</h1>
-            <button onclick={() => choose('workspace:versions')}>版本</button>
-            <button onclick={() => choose(schemaNode)}>组织规范</button>
-            <button onclick={() => show({type:'files'})}>原始文件</button>
-            <button onclick={() => show({type:'help'})}>帮助</button>
-            {#each workspace?.schema?.documents ?? [] as doc}<p><button onclick={() => choose(documentNode(doc.path))}>{doc.title}</button></p>{/each}
-            {#each Object.entries(workspace?.schema?.external ?? {}) as [id, item]}<p><button onclick={() => choose(externalNode(id))}>{item.title}</button></p>{/each}
-          {/if}
+          </div>
+          <p class="commit-meta">Claristruct {view.tool_version} · <button class="quiet-action" onclick={() => show({type:'changes'})}>查看变更</button></p>
         {:else if selected === schemaNode && workspace?.schema}
-          <button onclick={() => choose(workspaceNode)}>返回工作区</button>
+          <button class="return-link" onclick={() => choose(lastResearch || order[0] || '')}>‹ 返回研究知识</button>
           {@render schemaPage()}
         {:else if activeDocument}
-          <button onclick={() => choose(workspaceNode)}>返回工作区</button>
+          <button class="return-link" onclick={() => choose(lastResearch || order[0] || '')}>‹ 返回研究知识</button>
           <h1>{activeDocument.title}</h1>
           {#if source(activeDocument.path) === undefined}<p>此快照中没有可读取的文档。</p>{:else}{@render documentBody(activeDocument.path)}{/if}
         {:else if activeExternal}
-          <button onclick={() => choose(lastResearch || workspaceNode)}>返回</button>
+          <button class="return-link" onclick={() => choose(lastResearch || order[0] || '')}>‹ 返回研究知识</button>
           <h1>{activeExternal.title}</h1>
           {@render externalPage(selected.slice(9))}
         {:else}
@@ -359,14 +391,14 @@
       {:else if panel.type === 'external' && panel.path}{workspace?.schema?.external[panel.path]?.title ?? panel.path}
       {:else}{panel.path ?? '完整 Diff'}{/if}
     </strong><span class="bar-spacer"></span>{#if backStack.length}<button onclick={back}>返回</button>{/if}<button onclick={() => dialog.close()}>关闭</button></header>
-    <div class="dialog-content" bind:this={content}>
+    <div class="dialog-content" class:snapshot-base={side === 'base'} bind:this={content}>
       {#if panel.type === 'changes'}
         {#if !panel.path}
           <h2>知识变更 · {model?.knowledge_changes?.length ?? 0}</h2>
           {#each model?.knowledge_changes ?? [] as change}
             <div class="index-file">
-              <button onclick={() => openChange(change)}>{change.title}</button><small>{changeLabels[change.status]}</small>
-              {#if change.fields.length}<small>{change.fields.join('、')}</small>{/if}
+              <button class="index-title" onclick={() => openChange(change)}>{change.title}</button><small class="change-status" data-status={change.status}>{changeLabels[change.status]}</small>
+              {#if change.fields.length}<small class="change-field-list">{change.fields.join('、')}</small>{/if}
             </div>
           {:else}<p>没有知识层变更。</p>{/each}
           <h2>Git 文件 · {changesByPath.size} · 差异条目 {model?.changes.length ?? 0}</h2>
@@ -389,7 +421,7 @@
         {#each Object.entries(workspace?.coverage ?? {}) as [path, record]}
           <div class="index-file">
             {#if record.category === 'ignored' || !files.has(path)}<code>{path}</code>{:else}<button onclick={() => show({ type: 'file', path })}>{path}</button>{/if}
-            <small>{record.category}{record.via ? ' · ' + record.via : ''}</small>
+            <small class="index-meta">{record.category}{record.via ? ' · ' + record.via : ''}</small>
             {#if record.owner}<button onclick={() => choose(record.owner!)}>{workspace?.objects[record.owner]?.title ?? record.owner}</button>{/if}
             {#if changesByPath.get(path)?.some(change => change.category !== 'excluded')}<button onclick={() => showDiff(path)}>Diff</button>{/if}
           </div>
@@ -402,7 +434,7 @@
           <details open={issues.length > 0}>
             <summary>{label} · {checkLabels[workspace?.checks?.[category] ?? 'not_run']}{issues.length ? ' · ' + issues.length + ' 项' : ''}</summary>
             {#each issues as item}
-              <div class="index-file"><strong>{levels[item.level]}</strong>
+              <div class="index-file"><strong class="diagnostic-level" data-status={item.level}>{levels[item.level]}</strong>
                 <button onclick={() => show({ type: 'file', path: item.path, line: item.focus ?? fieldLine(source(item.path), item.field ?? undefined) })}>{item.path}{item.field ? ' · ' + item.field : ''}{item.focus ? ':' + item.focus : ''}</button>
                 <p>{item.detail}</p>
                 {#if item.category === 'file_coverage'}<p>确认是否需要实际知识关联、迁移或删除旧文档，或精确排除无关配置。</p>{/if}
@@ -469,9 +501,14 @@
       {@const itemPath = [...context, field.name, String(position)]}
       {@const matching = model?.item_comparisons?.[side]?.[selected]?.[JSON.stringify(itemPath)]}
       {@const counterpart = matching?.counterpart == null ? undefined : opposite?.items[matching.counterpart]}
-      {#if matching && matching.status !== 'equal' && !(field.kind === 'code' && matching.status === 'modified')}
-        <small class="field-change">{matching.status === 'added' ? (side === 'target' ? '新增' : '仅在基准') : matching.status === 'modified' ? '修改' : '无法唯一匹配'}</small>
-      {/if}
+      <div class="field-item" class:field-change={!!matching && matching.status !== 'equal'}
+        class:change-added={matching?.status === 'added' && side === 'target'}
+        class:change-removed={matching?.status === 'added' && side === 'base'}
+        class:change-modified={matching?.status === 'modified'}
+        class:change-unknown={matching?.status === 'unknown'}
+        data-item-path={JSON.stringify(itemPath)}
+        title={matching?.status === 'added' ? (side === 'target' ? '新增' : '仅在基准') : matching?.status === 'modified' ? '修改' : undefined}>
+      {#if matching?.status === 'unknown'}<small class="comparison-note">无法唯一匹配 · 请对照完整版本</small>{/if}
       {#if item.type === 'text'}
         {#if field.label !== field.name}<h3 class="field-label">{field.label}</h3>{/if}
         <div class="prose" class:object-interface={field.kind === 'interface'}>{@html matching?.status === 'modified' && counterpart?.type === 'text' ? renderChanged(item.text, counterpart.text) : render(item.text)}</div>
@@ -493,8 +530,9 @@
       {:else if image(item.path)}
         <figure><img src={image(item.path)} alt={field.label} /></figure>
       {:else}
-        <p><button onclick={() => show({ type: 'file', path: item.path })}>{field.label} · {item.path}</button></p>
+        <p><button class="knowledge-link" onclick={() => show({ type: 'file', path: item.path })}>{field.label} · {item.path}</button></p>
       {/if}
+      </div>
     {/each}
   {/each}
 {/snippet}
@@ -502,9 +540,10 @@
 {#snippet sourceCode(path: string, range?: Range | null, expanded = false, compare?: () => void, useSide = side)}
   {@const file = files.get(path)}
   <section class="source-file knowledge-source" aria-label={path}>
-    <div class="source-path">
+    <div class="source-path source-header">
       {#if expanded}<code>{path}{range ? ':' + range.start + '–' + range.end : ''}</code>
       {:else}<button class="source-name" onclick={() => show({ type: 'code', path, range })}><code>{path}{range ? ':' + range.start + '–' + range.end : ''}</code></button>{/if}
+      <span class="bar-spacer"></span>
       {#if (changesByPath.get(path) ?? []).some(change => change.category !== 'excluded' &&
           (!range || change.side === 'metadata' || (change.side === useSide && change.line !== null && range.start <= change.line && change.line <= range.end)))}
         <button onclick={compare ?? (() => showDiff(path))}>Diff</button>
@@ -537,13 +576,15 @@
   <ul class="navigation-tree">
     {#each nodes as node (node.id)}
       <li>
-        <div class="navigation-node">
+        <div class="navigation-node" class:root-node={node.id === '.'} class:top-level={!!node.number && !node.number.includes('.')}>
           {#if node.children.length}
             <button class="tree-toggle" aria-expanded={!!expanded[node.id]} aria-label={(expanded[node.id] ? '折叠 ' : '展开 ') + node.title} onclick={() => toggle(node.id)}>{expanded[node.id] ? '▾' : '▸'}</button>
           {/if}
           {#if !node.children.length}<span class="tree-spacer" aria-hidden="true"></span>{/if}
-          <button class:current={selected === node.id} aria-current={selected === node.id ? 'page' : undefined} onclick={() => choose(node.id)}>
-            {node.number ? node.number + ' ' : ''}{node.title}{#if changedNodes.has(node.id)}<span class="change-dot" title={changeLabels[changedNodes.get(node.id)!]} aria-hidden="true"></span>{/if}
+          <button class="tree-label" class:current={selected === node.id} aria-current={selected === node.id ? 'page' : undefined} onclick={() => choose(node.id)}>
+            {#if node.number}<span class="tree-number">{node.number}</span>{/if}
+            <span class="tree-title">{node.id === '.' ? '研究总览' : node.title}</span>
+            {#if changedNodes.has(node.id)}<span class="change-dot" data-status={changedNodes.get(node.id)} title={changeLabels[changedNodes.get(node.id)!]} aria-label={changeLabels[changedNodes.get(node.id)!]}></span>{/if}
           </button>
         </div>
         {#if expanded[node.id] && node.children.length}{@render navigation(node.children)}{/if}
@@ -560,10 +601,10 @@
   }}>
     {@html renderDocument(path)}
   </div>
-  <div class="source-path">
-    <button onclick={() => show({ type: 'file', path })}>Markdown 原文</button>
+  <div class="document-actions">
+    <button class="quiet-action" onclick={() => show({ type: 'file', path })}>原文</button>
     {#if changesByPath.has(path)}
-      <button onclick={() => showDiff(path)}>文档 Diff</button>
+      <button class="quiet-action" onclick={() => showDiff(path)}>Diff</button>
     {/if}
   </div>
 {/snippet}
