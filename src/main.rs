@@ -562,12 +562,7 @@ fn verify_gate(input: &Input, base: &str) -> Result<()> {
             .filter(|entry| {
                 matches!(
                     entry.path.rsplit('/').next(),
-                    Some(
-                        ".claristructignore"
-                            | ".claristructdefer"
-                            | ".claristructheight"
-                            | "claristruct.toml"
-                    )
+                    Some(".claristructignore" | ".claristructheight" | "claristruct.toml")
                 ) || entry.path.starts_with(".github/workflows/")
             })
             .map(|entry| (entry.path.clone(), entry.mode.clone(), entry.oid.clone()))
@@ -577,6 +572,74 @@ fn verify_gate(input: &Input, base: &str) -> Result<()> {
         policy(&before) == policy(&after),
         "Candidate changes trusted rules, ignore, deferral, height exceptions or CI. A researcher must authorize the policy update separately."
     );
+    let lists = |snapshot: &git::Snapshot| -> Result<
+        std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>,
+    > {
+        let mut lists = std::collections::BTreeMap::new();
+        for entry in snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.path.rsplit('/').next() == Some(workspace::DEFER))
+        {
+            let folder = entry.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            ensure!(
+                entry.valid_path
+                    && entry.mode.starts_with("100")
+                    && snapshot
+                        .entries
+                        .iter()
+                        .any(|e| e.path == workspace::joined(folder, project::CONFIG)
+                            && e.mode.starts_with("100")),
+                "Invalid deferral list at {}; a researcher must authorize policy changes",
+                entry.path
+            );
+            let mut policies = project::Version {
+                commit: None,
+                files: Default::default(),
+            };
+            let ignore = workspace::joined(folder, project::IGNORE);
+            if let Some(rule) = snapshot.entries.iter().find(|e| e.path == ignore) {
+                if let Some(file) = project::Version::read_file(snapshot, rule)? {
+                    policies.files.insert(project::IGNORE.into(), file);
+                }
+            }
+            let allowed = project::scope(&policies)?;
+            let content = String::from_utf8(snapshot.read(entry)?)?;
+            let mut paths = std::collections::BTreeSet::new();
+            for (line, path, valid) in workspace::deferral_entries(&content) {
+                let full = workspace::joined(folder, path);
+                ensure!(
+                    valid
+                        && allowed(path)
+                        && snapshot
+                            .entries
+                            .iter()
+                            .any(|e| e.path == full && e.valid_path && e.mode.starts_with("100"))
+                        && !path.match_indices('/').any(|(at, _)| {
+                            let config = workspace::joined(
+                                folder,
+                                &format!("{}/claristruct.toml", &path[..at]),
+                            );
+                            snapshot.entries.iter().any(|e| e.path == config)
+                        }),
+                    "Invalid deferred path {}:{line}: {path}; a researcher must authorize policy changes",
+                    entry.path
+                );
+                paths.insert(path.to_owned());
+            }
+            lists.insert(entry.path.clone(), (entry.mode.clone(), paths));
+        }
+        Ok(lists)
+    };
+    let trusted = lists(&before)?;
+    for (file, (mode, entries)) in lists(&after)? {
+        ensure!(
+            trusted.get(&file).is_some_and(
+                |(old_mode, old_entries)| mode == *old_mode && entries.is_subset(old_entries)
+            ),
+            "Candidate changes trusted rules by adding or expanding {file}; a researcher must authorize the policy update separately."
+        );
+    }
     Ok(())
 }
 

@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix="claristruct-maintenance-") as temporary
     (repo / "claristruct.toml").write_text(
         '[[fields]]\nname="title"\ntype="title"\nrequired=true\n'
         '[[fields]]\nname="article"\ntype="document"\n'
+        '[[fields]]\nname="code"\ntype="code"\nmultiple=true\n'
     )
     knowledge = repo / "knowledge.toml"
     knowledge.write_text('title="Trusted"\n')
@@ -70,4 +71,52 @@ with tempfile.TemporaryDirectory(prefix="claristruct-maintenance-") as temporary
     draft.write_text(("This content needs a real exception. " * 15 + "\n\n") * 30)
     (repo / ".claristructheight").write_text('"." = "Approved for fixture"\n')
     assert "recorded exception" in execute("check", "--json").stdout
+    (repo / ".claristructheight").unlink()
+    draft.unlink()
+    source = repo / "thing.py"
+    source.write_text("class A:\n    def first(self):\n        return 1\n    def second(self):\n        return 2\n")
+    (repo / "later.md").write_text("Deferred notes")
+    defer.write_text("thing.py\nlater.md\n")
+    header = 'title="Candidate"\n'
+    knowledge.write_text(header)
+    initial = commit("Researcher approved deferred files")
+    execute("check")
+    knowledge.write_text(header + 'code=["thing.py#symbol:A.first"]\n')
+    partial = commit("Partial source coverage")
+    work = execute("check", "--json")
+    fixed = execute("check", "--target", partial, "--gate-base", initial, "--json")
+    assert work.stdout == fixed.stdout
+    assert "Deferred uncovered Python behavior" in fixed.stdout
+    partial_source = json.loads(execute("read", "--target", partial, "--object", ".").stdout)
+    assert "return 1" in partial_source["contents"][0]["source"]
+    defer.write_text("later.md\n")
+    premature = commit("Remove deferral before coverage")
+    assert "Uncovered Python behavior" in execute("check", "--target", premature, "--gate-base", initial, expected=1).stdout
+    defer.write_text("thing.py\nlater.md\n")
+    knowledge.write_text(header + 'code=["thing.py#symbol:A.first","thing.py#symbol:A.second"]\narticle="later.md"\n')
+    full = commit("Full coverage leaves obsolete deferrals")
+    assert execute("check", "--target", full, "--gate-base", initial, expected=1).stdout.count("is completely covered") == 2
+    defer.unlink()
+    clean = commit("Remove all obsolete deferrals")
+    execute("check", "--target", clean, "--gate-base", initial)
+    (repo / "new.md").write_text("Unrelated")
+    defer.write_text("new.md\n")
+    replacement = commit("Replace deferred path")
+    assert "trusted rules" in execute("check", "--target", replacement, "--gate-base", initial, expected=1).stderr
+    defer.write_text("thing.py\nthing.py\n")
+    duplicated = commit("Duplicate deferral")
+    assert "Invalid deferred path" in execute("check", "--target", duplicated, "--gate-base", initial, expected=1).stderr
+    defer.unlink()
+    defer.symlink_to("thing.py")
+    linked = commit("Replace list with symbolic link")
+    assert "Invalid deferral list" in execute("check", "--target", linked, "--gate-base", initial, expected=1).stderr
+    defer.unlink()
+    defer.write_text("thing.py\n")
+    knowledge.write_text(header + 'code=["thing.py#symbol:A.absent"]\n')
+    assert "Unknown code range" in execute("check", expected=1).stdout
+    knowledge.write_text(header + 'article="later.md"\n')
+    (repo / "new.md").unlink()
+    source.write_text("def !!!\n")
+    output = execute("check", "--json", expected=2).stdout
+    assert "syntax" in output and "completely covered" not in output
     print("disk capture, pinned check, height, deferral and exact-SHA gate passed")

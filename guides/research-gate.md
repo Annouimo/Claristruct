@@ -7,7 +7,7 @@ sh /path/to/trusted/verify-research-candidate.sh /path/to/verified/claristruct \
   /path/to/repository/projects/1d-pic "$TRUSTED_BASE_SHA" "$CANDIDATE_SHA"
 ```
 
-两参数需为完整 Git 提交 SHA。退出 1 拒绝错误、输入失败及未授权的策略文件变化。退出 2 拒绝必要的分析未知。获研究者批准的策略更新应先在受保护流程中单独确认，才可作为新的信任基准。避免让普通写入身份绕过必需检查。
+两参数需为完整 Git 提交 SHA。退出 1 拒绝错误、输入失败及未授权的策略文件变化。退出 2 拒绝必要的分析未知。普通候选可缩减现有暂缓列表或删除整份列表，仍需通过覆盖检查。新增或扩大暂缓须先取得研究者授权。获研究者批准的策略更新应先在受保护流程中单独确认，才可作为新的信任基准。避免让普通写入身份绕过必需检查。
 
 ## GitHub 接入
 

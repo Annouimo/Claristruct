@@ -1,46 +1,7 @@
 use crate::python::Span;
-use tree_sitter::Node;
 
-pub fn plain_string(node: Node<'_>, source: &str) -> bool {
-    match node.kind() {
-        "string" => {
-            let raw = &source[node.byte_range()];
-            let prefix = raw.split(['\'', '"']).next().unwrap_or("");
-            matches!(prefix.to_ascii_lowercase().as_str(), "" | "r" | "u")
-        }
-        "concatenated_string" => node
-            .named_children(&mut node.walk())
-            .all(|part| plain_string(part, source)),
-        _ => false,
-    }
-}
-
-fn docstring(node: Node<'_>, source: &str) -> bool {
-    if !plain_string(node, source) {
-        return false;
-    }
-    let Some(statement) = node
-        .parent()
-        .filter(|node| node.kind() == "expression_statement")
-    else {
-        return false;
-    };
-    let Some(container) = statement.parent() else {
-        return false;
-    };
-    if container.kind() != "module"
-        && !(container.kind() == "block"
-            && container.parent().is_some_and(|node| {
-                matches!(node.kind(), "function_definition" | "class_definition")
-            }))
-    {
-        return false;
-    }
-    container
-        .named_children(&mut container.walk())
-        .find(|node| node.kind() != "comment")
-        == Some(statement)
-}
+mod python_rules;
+pub use python_rules::plain_string;
 
 #[cfg(test)]
 mod tests {
@@ -56,6 +17,29 @@ mod tests {
                 && !lines.contains(&8)
                 && !lines.contains(&9)
         );
+    }
+    #[test]
+    fn class_shell_exemption_is_token_scoped_and_conservative() {
+        let cases = [
+            ("class A:\n    def f(self):\n        return 1\n", vec![2, 3]),
+            ("class A: pass\n", vec![1]),
+            ("class A: x = 1\n", vec![1]),
+            ("@decorate\nclass A:\n    pass\n", vec![1, 2, 3]),
+            ("class A(Base):\n    pass\n", vec![1, 2]),
+            ("class A(metaclass=M):\n    pass\n", vec![1, 2]),
+            ("class A[T]:\n    pass\n", vec![1, 2]),
+            (
+                "class A:\n    x = 1\n    def f(self, y=make()):\n        return y\n",
+                vec![2, 3, 4],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                behavior_lines(source).into_iter().collect::<Vec<_>>(),
+                expected,
+                "{source}"
+            );
+        }
     }
 }
 
@@ -75,11 +59,11 @@ pub fn behavior_lines(source: &str) -> std::collections::BTreeSet<usize> {
     let mut pending = vec![tree.root_node()];
     let mut lines = std::collections::BTreeSet::new();
     while let Some(node) = pending.pop() {
-        if matches!(
-            node.kind(),
-            "comment" | "import_statement" | "import_from_statement" | "future_import_statement"
-        ) || (matches!(node.kind(), "string" | "concatenated_string") && docstring(node, source))
-        {
+        if python_rules::skips_subtree(node, source) {
+            continue;
+        }
+        if let Some(body) = python_rules::plain_class_body(node) {
+            pending.push(body);
             continue;
         }
         if node.child_count() == 0 && node.end_byte() > node.start_byte() {

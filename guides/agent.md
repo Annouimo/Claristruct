@@ -10,3 +10,5 @@
 Build, Serve, and MDX default to committed HEAD. Read, Check, and Self-check can inspect local edits before committing. Git 2.34 or newer is required.
 
 For local maintenance, read, check and self-check capture the current directory when --target is omitted. Check the files again after staging if they changed. Before accepting a research candidate, check its exact SHA using a trusted binary and trusted base. See research-gate.md for review of policy changes, explicit deferrals and reading-height exceptions.
+
+Remove a deferral once the file is fully covered, then run check again. Ask the researcher before adding a deferral or relaxing trusted policy. You may propose coherent changes across knowledge fields. Raise important uncertainties and leave final semantic and core-code review to the researcher.

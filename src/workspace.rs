@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const OBJECT: &str = "knowledge.toml";
-const DEFER: &str = ".claristructdefer";
+pub const DEFER: &str = ".claristructdefer";
 const HEIGHT: &str = ".claristructheight";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -420,6 +420,22 @@ fn normalize(base: &str, value: &str) -> Result<String> {
 
 fn owner<'a>(objects: &'a BTreeSet<String>, directory: &str) -> Option<&'a String> {
     ancestors(directory).find_map(|path| objects.get(path))
+}
+
+/// One exact path per line, with identical syntax for working checks and the gate.
+pub fn deferral_entries(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
+    let mut seen = BTreeSet::new();
+    text.lines().enumerate().filter_map(move |(index, line)| {
+        let path = line.trim();
+        if path.is_empty() || path.starts_with('#') {
+            return None;
+        }
+        let valid = declared_path(path)
+            && !path.contains(['*', '[', ']', '?'])
+            && !metadata(path)
+            && seen.insert(path);
+        Some((index + 1, path, valid))
+    })
 }
 
 fn metadata(path: &str) -> bool {
@@ -1151,19 +1167,11 @@ pub fn inspect(
     if let Some(file) = version.files.get(DEFER) {
         match regular(Some(file)).and_then(|file| file.text.as_deref()) {
             Some(text) => {
-                for (line, path) in text
-                    .lines()
-                    .enumerate()
-                    .map(|(line, path)| (line + 1, path.trim()))
-                    .filter(|(_, path)| !path.is_empty() && !path.starts_with('#'))
-                {
-                    if !declared_path(path)
-                        || path.contains(['*', '[', ']', '?'])
-                        || metadata(path)
+                for (line, path, valid) in deferral_entries(text) {
+                    if !valid
                         || in_nested(path)
                         || ignored(path)
                         || regular(version.files.get(path)).is_none()
-                        || !deferred.insert(path.to_owned())
                     {
                         workspace.diagnostics.push(
                             warning(
@@ -1175,6 +1183,8 @@ pub fn inspect(
                             )
                             .at("file_coverage", Some(line)),
                         );
+                    } else {
+                        deferred.insert(path.to_owned());
                     }
                 }
             }
@@ -1271,11 +1281,9 @@ pub fn inspect(
             },
         );
     }
+    let mut complete_python = BTreeSet::new();
     for (path, required) in required_lines {
         let ranges = by_code.get(&path);
-        if ranges.is_none() && deferred.contains(&path) {
-            continue;
-        }
         let uncovered = required
             .into_iter()
             .filter(|line| {
@@ -1288,17 +1296,38 @@ pub fn inspect(
                 })
             })
             .collect::<Vec<_>>();
-        if !uncovered.is_empty() {
+        if uncovered.is_empty() {
+            complete_python.insert(path);
+        } else {
+            let deferred = deferred.contains(&path);
+            let state = if deferred {
+                "Deferred uncovered Python behavior"
+            } else {
+                "Uncovered Python behavior"
+            };
+            workspace.diagnostics.push(
+                warning(
+                    if deferred { "warning" } else { "error" },
+                    &path,
+                    format!("{state} at lines {}", line_ranges(&uncovered)),
+                )
+                .at("code_coverage", uncovered.first().copied()),
+            );
+        }
+    }
+    for path in deferred {
+        if reached.contains_key(&path)
+            && (!path.ends_with(".py") || complete_python.contains(&path))
+        {
             workspace.diagnostics.push(
                 warning(
                     "error",
-                    &path,
+                    DEFER,
                     format!(
-                        "Uncovered Python behavior at lines {}",
-                        line_ranges(&uncovered)
+                        "{path} is completely covered. Remove its entry from {DEFER} and recheck."
                     ),
                 )
-                .at("code_coverage", uncovered.first().copied()),
+                .at("file_coverage", None),
             );
         }
     }
