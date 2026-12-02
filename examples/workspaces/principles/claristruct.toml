@@ -1,0 +1,37 @@
+title = "可维护的知识"
+
+[external.shared_practice]
+title = "Annouimo/knowledge"
+scope = "组织与维护"
+source = "https://github.com/Annouimo/knowledge"
+
+[[fields]]
+name = "heading"
+type = "title"
+required = true
+
+[[fields]]
+name = "conclusion"
+type = "interface"
+
+[[fields]]
+name = "explanation"
+type = "document"
+
+[[fields]]
+name = "adopts"
+type = "import"
+multiple = true
+
+[[fields]]
+name = "related"
+type = "reference"
+
+[[fields]]
+name = "draft_notes"
+type = "text"
+display = false
+
+[[fields]]
+name = "after"
+type = "next"

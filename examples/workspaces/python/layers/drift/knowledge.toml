@@ -1,0 +1,9 @@
+name = "位置更新"
+contract = "更新位置并保持速度及状态对象身份。"
+uses = ["/state"]
+lesson = "explanation.md"
+
+[[evidence]]
+claim = "一步更新量为速度乘以时间步长。"
+implementation = ["step.py#label:update"]
+verification = ["test_step.py#symbol:test_step"]
