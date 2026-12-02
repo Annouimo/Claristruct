@@ -69,22 +69,36 @@ pub struct Version {
 
 impl Version {
     pub fn committed(snapshot: Snapshot) -> Result<Self> {
-        Self::committed_in(snapshot, "")
+        Self::committed_in(&snapshot, "")
     }
 
-    pub fn committed_in(snapshot: Snapshot, prefix: &str) -> Result<Self> {
+    pub fn committed_in(snapshot: &Snapshot, prefix: &str) -> Result<Self> {
         let mut files = BTreeMap::new();
-        for entry in snapshot.entries.iter().filter(|e| e.kind != "directory") {
+        for entry in &snapshot.entries {
             let Some(path) = crate::workspace::relative(&entry.path, prefix) else {
                 continue;
             };
-            ensure!(
-                entry.valid_path,
-                "Repository contains a non-UTF-8 path. Refusing an incomplete comparison"
-            );
-            let bytes = if entry.kind == "submodule"
-                || entry.size.is_some_and(|size| size > git::MAX_BLOB)
-            {
+            if let Some(mut file) = Self::read_file(snapshot, entry)? {
+                file.path = path.clone();
+                files.insert(path, file);
+            }
+        }
+        Ok(Self {
+            commit: Some(snapshot.commit.clone()),
+            files,
+        })
+    }
+
+    pub(crate) fn read_file(snapshot: &Snapshot, entry: &git::Entry) -> Result<Option<File>> {
+        if entry.kind == "directory" {
+            return Ok(None);
+        }
+        ensure!(
+            entry.valid_path,
+            "Repository contains a non-UTF-8 path. Refusing an incomplete comparison"
+        );
+        let bytes =
+            if entry.kind == "submodule" || entry.size.is_some_and(|size| size > git::MAX_BLOB) {
                 None
             } else {
                 Some(
@@ -93,21 +107,23 @@ impl Version {
                         .with_context(|| format!("Cannot read {}", entry.path))?,
                 )
             };
-            let hash = bytes.is_none().then(|| entry.oid.clone());
-            files.insert(
-                path.clone(),
-                File::new(path, entry.mode.clone(), entry.size, bytes, hash),
-            );
-        }
-        Ok(Self {
-            commit: Some(snapshot.commit),
-            files,
-        })
+        let hash = bytes.is_none().then(|| entry.oid.clone());
+        Ok(Some(File::new(
+            entry.path.clone(),
+            entry.mode.clone(),
+            entry.size,
+            bytes,
+            hash,
+        )))
     }
 
     pub fn fingerprint(&self) -> String {
         let mut digest = Sha256::new();
-        for file in self.files.values().filter(|file| file.path != RECORD) {
+        for file in self
+            .files
+            .values()
+            .filter(|file| file.path != RECORD && !file.path.starts_with("repo:/"))
+        {
             digest.update(serde_json::to_vec(&(&file.path, &file.mode, &file.hash)).unwrap());
         }
         digest

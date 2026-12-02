@@ -20,6 +20,15 @@ pub struct Change {
 }
 
 #[derive(Serialize)]
+pub struct KnowledgeChange {
+    pub kind: &'static str,
+    pub key: String,
+    pub title: String,
+    pub status: &'static str,
+    pub fields: Vec<String>,
+}
+
+#[derive(Serialize)]
 pub struct Model {
     pub title: String,
     pub base: Option<String>,
@@ -31,6 +40,7 @@ pub struct Model {
     pub baseline_workspace: Option<crate::workspace::Workspace>,
     pub files: Vec<DisplayFile>,
     pub changes: Vec<Change>,
+    pub knowledge_changes: Vec<KnowledgeChange>,
     pub diagnostics: Vec<Diagnostic>,
     pub definitions: BTreeMap<String, Vec<knowledge::Definition>>,
     pub labels: BTreeMap<String, Range>,
@@ -73,6 +83,14 @@ pub fn build(
     let old_scope = project::scope(old);
     let new_scope = project::scope(target);
     let included = |old_side: bool, path: &str| {
+        let version = if old_side { old } else { target };
+        if path.match_indices('/').any(|(index, _)| {
+            version
+                .files
+                .contains_key(&format!("{}/claristruct.toml", &path[..index]))
+        }) {
+            return false;
+        }
         let scope = if old_side { &old_scope } else { &new_scope };
         scope.as_ref().is_ok_and(|scope| scope(path))
     };
@@ -95,10 +113,11 @@ pub fn build(
                 format!("{error:#}"),
             ));
         }
+        workspace::set_check(&mut model, "structure", true);
         (model, symbols.definitions, symbols.labels)
     };
-    let (workspace, definitions, labels) = scan(target, false);
-    let (baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
+    let (mut workspace, definitions, labels) = scan(target, false);
+    let (mut baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
         let (ws, defs, labels) = scan(base, true);
         (Some(ws), defs, labels)
     } else {
@@ -185,7 +204,16 @@ pub fn build(
                 || excluded
             {
                 "excluded"
-            } else if !objects.is_empty()
+            } else if path.starts_with("repo:/")
+                || workspace
+                    .schema
+                    .as_ref()
+                    .is_some_and(|schema| schema.documents.iter().any(|doc| &doc.path == path))
+                || baseline_workspace
+                    .as_ref()
+                    .and_then(|ws| ws.schema.as_ref())
+                    .is_some_and(|schema| schema.documents.iter().any(|doc| &doc.path == path))
+                || !objects.is_empty()
                 || matches!(path.as_str(), project::CONFIG | project::IGNORE)
             {
                 "associated"
@@ -253,6 +281,26 @@ pub fn build(
             );
         }
     }
+    let change_status = if base.is_none() {
+        "not_run"
+    } else if baseline_workspace
+        .as_ref()
+        .is_none_or(|past| past.schema.is_none())
+        || workspace.schema.is_none()
+        || changes
+            .iter()
+            .any(|change| change.category == "unassociated")
+    {
+        "unknown"
+    } else {
+        "passed"
+    };
+    workspace.checks.insert("changes", change_status);
+    if let Some(old) = &mut baseline_workspace {
+        old.checks.insert("changes", change_status);
+    }
+    let knowledge_changes =
+        knowledge_changes(baseline_workspace.as_ref(), &workspace, &files, &changes);
     let diagnostics = workspace.diagnostics.clone();
     let title = workspace
         .schema
@@ -280,6 +328,7 @@ pub fn build(
         baseline_workspace,
         files,
         changes,
+        knowledge_changes,
         diagnostics,
         definitions,
         labels,
@@ -386,7 +435,8 @@ pub fn text_diff(model: &Model, path: Option<&str>) -> String {
 
 pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Result<String> {
     if model.changes.iter().any(|change| {
-        change.category == "excluded"
+        change.path.starts_with("repo:/")
+            || change.category == "excluded"
             || model.files.iter().any(|file| {
                 file.path == change.path
                     && (file.present_before != file.present_after)
@@ -439,4 +489,219 @@ pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Re
         }
     }
     Ok(text_diff(model, path))
+}
+
+fn knowledge_changes(
+    base: Option<&crate::workspace::Workspace>,
+    target: &crate::workspace::Workspace,
+    files: &[DisplayFile],
+    changes: &[Change],
+) -> Vec<KnowledgeChange> {
+    use crate::workspace::{Item, Kind, Value, values};
+    let empty = crate::workspace::Workspace::default();
+    let base = base.unwrap_or(&empty);
+    let mut result = Vec::new();
+    let changed_files = changes
+        .iter()
+        .filter(|item| item.category != "excluded")
+        .map(|item| item.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let add =
+        |result: &mut Vec<_>, kind, key: &str, title: &str, before, after, modified, fields| {
+            let status = match (before, after, modified) {
+                (false, true, _) => "added",
+                (true, false, _) => "removed",
+                (true, true, true) => "modified",
+                _ => return,
+            };
+            result.push(KnowledgeChange {
+                kind,
+                key: key.to_owned(),
+                title: title.to_owned(),
+                status,
+                fields,
+            });
+        };
+    fn without_ranges(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if object.get("type").and_then(serde_json::Value::as_str) == Some("file") {
+                    object.remove("range");
+                }
+                object.values_mut().for_each(without_ranges);
+            }
+            serde_json::Value::Array(array) => array.iter_mut().for_each(without_ranges),
+            _ => {}
+        }
+    }
+    let field_text = |field: &Value| {
+        let mut data = serde_json::to_value(field).expect("Knowledge fields are serializable");
+        without_ranges(&mut data);
+        data
+    };
+    for path in base
+        .objects
+        .keys()
+        .chain(target.objects.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let before = base.objects.get(path);
+        let after = target.objects.get(path);
+        let by_name = |object: Option<&crate::workspace::Object>| {
+            object
+                .into_iter()
+                .flat_map(|object| &object.fields)
+                .filter(|field| field.kind != Kind::Next)
+                .map(|field| (field.name.clone(), field_text(field)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let left = by_name(before);
+        let right = by_name(after);
+        let fields = left
+            .keys()
+            .chain(right.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| left.get(*name) != right.get(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let linked_source_changed = changes.iter().any(|item| item.category != "excluded"
+            && item.objects.contains(path) && item.path.rsplit('/').next() != Some(crate::workspace::OBJECT))
+            || before.into_iter().chain(after).any(|object| values(&object.fields).any(|(field, item)| {
+                matches!(item, Item::File { path, .. } if field.kind != Kind::Code && changed_files.contains(path.as_str()))
+            }));
+        add(
+            &mut result,
+            "object",
+            path,
+            &after.or(before).unwrap().title,
+            before.is_some(),
+            after.is_some(),
+            !fields.is_empty() || linked_source_changed,
+            fields,
+        );
+    }
+    let old_schema = base.schema.as_ref();
+    let new_schema = target.schema.as_ref();
+    add(
+        &mut result,
+        "schema",
+        "claristruct.toml",
+        "工作区规范",
+        old_schema.is_some(),
+        new_schema.is_some(),
+        changed_files.contains(project::CONFIG),
+        vec![],
+    );
+    let documents = |workspace: &crate::workspace::Workspace| {
+        workspace
+            .schema
+            .iter()
+            .flat_map(|schema| &schema.documents)
+            .map(|doc| (doc.path.clone(), doc.title.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let old_docs = documents(base);
+    let new_docs = documents(target);
+    for path in old_docs
+        .keys()
+        .chain(new_docs.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let before = old_docs.get(path);
+        let after = new_docs.get(path);
+        let file = files.iter().find(|file| &file.path == path);
+        add(
+            &mut result,
+            "document",
+            path,
+            after.or(before).unwrap(),
+            before.is_some() && file.is_some_and(|file| file.present_before),
+            after.is_some() && file.is_some_and(|file| file.present_after),
+            before != after || changed_files.contains(path.as_str()),
+            vec![],
+        );
+    }
+    let old_external = old_schema
+        .into_iter()
+        .flat_map(|schema| &schema.external)
+        .collect::<BTreeMap<_, _>>();
+    let new_external = new_schema
+        .into_iter()
+        .flat_map(|schema| &schema.external)
+        .collect::<BTreeMap<_, _>>();
+    for id in old_external
+        .keys()
+        .chain(new_external.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let before = old_external.get(id);
+        let after = new_external.get(id);
+        add(
+            &mut result,
+            "external",
+            id,
+            &after.or(before).unwrap().title,
+            before.is_some(),
+            after.is_some(),
+            serde_json::to_value(before).ok() != serde_json::to_value(after).ok(),
+            vec![],
+        );
+    }
+    result
+}
+
+pub fn maintenance_context(model: &Model, current: &crate::workspace::Object) -> serde_json::Value {
+    use serde_json::json;
+    let workspace = &model.workspace;
+    let summary = |object: &crate::workspace::Object| {
+        json!({
+            "path": object.path, "title": object.title, "interface": object.interface,
+            "scope": workspace.coverage.iter().filter(|(_, value)| value.owner.as_deref() == Some(&object.path))
+                .map(|(path, _)| path).collect::<Vec<_>>()
+        })
+    };
+    let parent = current
+        .parent
+        .as_ref()
+        .and_then(|path| workspace.objects.get(path))
+        .map(&summary);
+    let children = workspace
+        .order
+        .iter()
+        .filter_map(|path| workspace.objects.get(path))
+        .filter(|object| object.parent.as_deref() == Some(&current.path))
+        .map(&summary)
+        .collect::<Vec<_>>();
+    let documents = workspace
+        .schema
+        .iter()
+        .flat_map(|schema| &schema.documents)
+        .filter_map(|doc| {
+            let file = model.files.iter().find(|file| file.path == doc.path)?;
+            Some(json!({"title":doc.title,"path":doc.path,"source":file.after.as_ref()?}))
+        })
+        .collect::<Vec<_>>();
+    let diagnostics = workspace
+        .diagnostics
+        .iter()
+        .filter(|item| {
+            item.path == project::CONFIG
+                || workspace
+                    .coverage
+                    .get(&item.path)
+                    .is_some_and(|coverage| coverage.owner.as_deref() == Some(&current.path))
+                || workspace
+                    .references
+                    .get(&item.path)
+                    .is_some_and(|uses| uses.iter().any(|item| item.object == current.path))
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "target": model.target, "base": model.base, "workspace": model.workspace_prefix,
+        "schema": workspace.schema, "documents": documents, "checks": workspace.checks,
+        "scope": summary(current)["scope"], "parent": parent, "children": children,
+        "diagnostics": diagnostics,
+        "changes": model.changes.iter().filter(|change| change.category != "excluded" && change.objects.contains(&current.path)).collect::<Vec<_>>()
+    })
 }

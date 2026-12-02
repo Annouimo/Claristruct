@@ -24,6 +24,8 @@ pub struct Definition {
 #[derive(Serialize, Clone)]
 pub struct Diagnostic {
     pub level: &'static str,
+    pub category: &'static str,
+    pub field: Option<String>,
     pub path: String,
     pub detail: String,
     pub focus: Option<usize>,
@@ -32,9 +34,24 @@ pub struct Diagnostic {
 pub fn warning(level: &'static str, path: &str, detail: impl Into<String>) -> Diagnostic {
     Diagnostic {
         level,
+        category: "structure",
+        field: None,
         path: path.into(),
         detail: detail.into(),
         focus: None,
+    }
+}
+
+impl Diagnostic {
+    pub fn at(mut self, category: &'static str, focus: Option<usize>) -> Self {
+        self.category = category;
+        self.focus = focus.or(self.focus);
+        self
+    }
+
+    pub fn field(mut self, name: &str) -> Self {
+        self.field = Some(name.to_owned());
+        self
     }
 }
 

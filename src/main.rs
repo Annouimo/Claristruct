@@ -22,7 +22,6 @@ use axum::{
     routing::{get, post},
 };
 use clap::{Args, Parser, Subcommand};
-use project::Version;
 use reader::Model;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -119,6 +118,9 @@ enum Command {
         /// Read one object and its direct knowledge interfaces.
         #[arg(long)]
         object: Option<String>,
+        /// Include committed maintenance rules, direct neighbors and diagnostics.
+        #[arg(long, requires = "object")]
+        context: bool,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -225,11 +227,11 @@ fn load_with_record(
     let prefix = workspace::location(&root, &input.project, |path| {
         committed.entries.iter().any(|entry| entry.path == path)
     })?;
-    let target = Version::committed_in(committed, &prefix)?;
+    let target = workspace::committed(committed, &prefix)?;
     let baseline = baseline
         .map(|reference| {
             git::Snapshot::open(&root, &reference)
-                .and_then(|snapshot| Version::committed_in(snapshot, &prefix))
+                .and_then(|snapshot| workspace::committed(snapshot, &prefix))
         })
         .transpose()?;
     let mut model = reader::build(baseline.as_ref(), &target, include_record, publishing)?;
@@ -712,6 +714,7 @@ async fn main() -> Result<()> {
             input,
             document,
             object,
+            context,
             label,
             changes,
             json,
@@ -738,7 +741,7 @@ async fn main() -> Result<()> {
                     }
                 }).collect::<Vec<_>>();
                 let contents = workspace::values(&current.fields).filter_map(|(field, item)| {
-                    let workspace::Item::File {path, range} = item else { return None; };
+                    let workspace::Item::File {path, range, ..} = item else { return None; };
                     let file = model.files.iter().find(|file| &file.path == path)?;
                     let source = file.after.as_ref().map(|source| range.as_ref().map_or_else(
                         || source.clone(), |range| source.lines().skip(range.start-1)
@@ -746,7 +749,12 @@ async fn main() -> Result<()> {
                     ));
                     Some(serde_json::json!({"field":field.name,"path":path,"range":range,"source":source}))
                 }).collect::<Vec<_>>();
-                serde_json::json!({"object":current,"imports":imports,"contents":contents})
+                let mut result =
+                    serde_json::json!({"object":current,"imports":imports,"contents":contents});
+                if context {
+                    result["context"] = reader::maintenance_context(&model, current);
+                }
+                result
             } else if let Some(key) = label.as_ref() {
                 let (path, label) = key
                     .split_once("#label:")
@@ -764,7 +772,11 @@ async fn main() -> Result<()> {
                 serde_json::json!({"range":range,"source":file.lines().skip(range.start-1).take(range.end-range.start+1).collect::<Vec<_>>().join("\n")})
             } else if let Some(path) = document.as_ref() {
                 ensure!(
-                    model.workspace.references.contains_key(path),
+                    model.workspace.references.contains_key(path)
+                        || model.workspace.schema.as_ref().is_some_and(|schema| schema
+                            .documents
+                            .iter()
+                            .any(|doc| &doc.path == path)),
                     "Unknown referenced document"
                 );
                 let file = model
@@ -777,7 +789,7 @@ async fn main() -> Result<()> {
             } else if changes {
                 serde_json::to_value(&model.changes)?
             } else {
-                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"diagnostics":model.diagnostics})
+                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"checks":model.workspace.checks,"diagnostics":model.diagnostics})
             };
             if json || object.is_some() {
                 println!("{}", serde_json::to_string_pretty(&result)?);

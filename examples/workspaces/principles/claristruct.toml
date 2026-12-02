@@ -13,6 +13,7 @@ required = true
 [[fields]]
 name = "conclusion"
 type = "interface"
+description = "概括实际可复用的结论；将推导和背景留在正文。"
 
 [[fields]]
 name = "explanation"

@@ -149,7 +149,7 @@ pub fn build(
     let prefix = crate::workspace::location(&root, project_path, |path| {
         snapshot.entries.iter().any(|entry| entry.path == path)
     })?;
-    let target = project::Version::committed_in(snapshot, &prefix)?;
+    let target = project::Version::committed_in(&snapshot, &prefix)?;
     let root = root.join(prefix);
     let source = crate::knowledge::analyze(&target.files);
     let scope = project::scope(&target)?;
