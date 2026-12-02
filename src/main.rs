@@ -1,7 +1,5 @@
 mod analysis;
-mod budget;
 mod distribution;
-mod evidence;
 mod frontend;
 mod git;
 mod knowledge;
@@ -26,7 +24,6 @@ use reader::Model;
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, Read},
     net::Ipv4Addr,
     path::{Path, PathBuf},
 };
@@ -93,73 +90,21 @@ enum Command {
         #[arg(long)]
         show: bool,
     },
-    Agents {
-        #[arg(value_parser=["status","update","remove"])]
-        operation: String,
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
-        #[arg(long)]
-        apply: bool,
-    },
-    Init {
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
-        #[arg(long)]
-        agents: bool,
-        #[arg(long)]
-        preview: bool,
-    },
+    /// Inspect committed repository metadata or read a scoped file.
     Read {
         #[command(flatten)]
         input: Input,
         #[arg(long)]
-        document: Option<String>,
-        /// Read one object and its direct knowledge interfaces.
-        #[arg(long)]
-        object: Option<String>,
-        /// Include committed maintenance rules, direct neighbors and diagnostics.
-        #[arg(long, requires = "object")]
-        context: bool,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
-        changes: bool,
+        path: Option<String>,
         #[arg(long)]
         json: bool,
-        /// Save an optional Agent work record in the project.
-        #[arg(long, conflicts_with = "no_record")]
-        record: bool,
-        #[arg(long, hide = true)]
-        no_record: bool,
     },
+    /// Compatibility entry point for descriptor syntax and reference diagnostics.
     Check {
         #[command(flatten)]
         input: Input,
         #[arg(long)]
         json: bool,
-        /// Require an exact candidate SHA and compare policy files against a trusted base SHA.
-        #[arg(long, requires = "target")]
-        gate_base: Option<String>,
-        /// Save an optional Agent work record in the project.
-        #[arg(long, conflicts_with = "no_record")]
-        record: bool,
-        #[arg(long, hide = true)]
-        no_record: bool,
-    },
-    SelfCheck {
-        #[command(flatten)]
-        input: Input,
-        #[arg(long)]
-        submit: bool,
-        /// Save an optional Agent work record in the project.
-        #[arg(long, conflicts_with = "no_record")]
-        record: bool,
-        #[arg(long, hide = true)]
-        no_record: bool,
-    },
-    Status {
-        #[command(flatten)]
-        input: Input,
     },
     Serve {
         #[command(flatten)]
@@ -206,49 +151,23 @@ enum Command {
 }
 
 fn load(input: &Input, publishing: Option<&str>) -> Result<(PathBuf, Model)> {
-    load_with_record(input, publishing, publishing.is_none())
-}
-
-fn load_with_record(
-    input: &Input,
-    publishing: Option<&str>,
-    include_record: bool,
-) -> Result<(PathBuf, Model)> {
-    load_input(input, publishing, include_record, false)
-}
-
-fn load_input(
-    input: &Input,
-    publishing: Option<&str>,
-    include_record: bool,
-    maintenance: bool,
-) -> Result<(PathBuf, Model)> {
-    let working = maintenance && input.target.is_none();
-    let target_ref = input.target.as_deref().unwrap_or("HEAD");
-    let (root, prefix, head, target) = capture(input, working)?;
-    let (baseline, base_strategy) = match input.base.as_deref() {
-        Some("empty") => (None, "explicit-empty"),
-        Some(reference) => (Some(reference.to_owned()), "explicit"),
-        None if publishing.is_some() => (None, "publication-empty"),
-        None if working => (head, "working-head"),
-        None => {
-            match project::baseline(&root, head.as_deref().context("Missing target commit")?)? {
-                Some(commit) => (Some(commit), "main-merge-base"),
-                None => (None, "no-main-merge-base"),
-            }
-        }
-    };
     ensure!(
         publishing.is_none_or(|scope| scope == "."),
-        "Select a workspace with --project; a static bundle requires --scope ."
+        "Build requires --scope ."
     );
+    let target_ref = input.target.as_deref().unwrap_or("HEAD");
+    let (root, prefix, target) = capture(input)?;
+    let baseline = input
+        .base
+        .as_ref()
+        .filter(|reference| reference.as_str() != "empty");
     let baseline = baseline
         .map(|reference| {
             git::Snapshot::open(&root, &reference)
                 .and_then(|snapshot| workspace::committed(snapshot, &prefix))
         })
         .transpose()?;
-    let mut model = reader::build(baseline.as_ref(), &target, include_record, publishing)?;
+    let mut model = reader::build(baseline.as_ref(), &target)?;
     model.workspace_prefix = prefix;
     model.base_selection = input.base.clone().unwrap_or_else(|| {
         if publishing.is_some() {
@@ -257,13 +176,19 @@ fn load_input(
             "auto".into()
         }
     });
-    model.target_selection = if working {
-        "working-directory"
+    model.target_selection = target_ref.into();
+    model.base_strategy = if input.base.is_some() {
+        "explicit"
     } else {
-        target_ref
+        "empty"
+    };
+    if model.title == "Claristruct" {
+        model.title = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
     }
-    .into();
-    model.base_strategy = base_strategy;
     if publishing.is_some() {
         model.base_commit = model
             .base
@@ -294,35 +219,15 @@ fn load_input(
     Ok((root, model))
 }
 
-fn capture(
-    input: &Input,
-    working: bool,
-) -> Result<(PathBuf, String, Option<String>, project::Version)> {
-    if working {
-        let (directory, _) = git::project_location(&input.project)?;
-        let root = project::git_root(&directory)?;
-        let prefix = workspace::location(&root, &input.project, |path| {
-            project::safe_path(&root, path)
-                .ok()
-                .and_then(|path| fs::symlink_metadata(path).ok())
-                .is_some_and(|info| info.is_file())
-        })?;
-        let head = git::git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|sha| sha.trim().to_owned());
-        let version = workspace::working(&root, &prefix)?;
-        return Ok((root, prefix, head, version));
-    }
+fn capture(input: &Input) -> Result<(PathBuf, String, project::Version)> {
     let reference = input.target.as_deref().unwrap_or("HEAD");
     let committed = git::Snapshot::target(&input.project, reference)?;
     let root = committed.root.clone();
-    let head = committed.commit.clone();
     let prefix = workspace::location(&root, &input.project, |path| {
         committed.entries.iter().any(|entry| entry.path == path)
     })?;
     let target = workspace::committed(committed, &prefix)?;
-    Ok((root, prefix, Some(head), target))
+    Ok((root, prefix, target))
 }
 
 type ApiError = (StatusCode, String);
@@ -526,120 +431,71 @@ fn write_bundle(
         model,
         tool_version: env!("CARGO_PKG_VERSION"),
     };
-    serde_json::to_writer(fs::File::create(directory.join("api/reader.json"))?, &data)?;
-    let mut diffs = std::collections::BTreeMap::new();
-    for path in model
-        .changes
-        .iter()
-        .map(|change| change.path.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        diffs.insert(path, reader::text_diff(&model, Some(path)));
-    }
-    serde_json::to_writer(fs::File::create(directory.join("api/diff.json"))?, &diffs)?;
-    Ok(())
-}
-
-fn verify_gate(input: &Input, base: &str) -> Result<()> {
-    let candidate = input
-        .target
-        .as_deref()
-        .context("Gate requires an explicit candidate SHA")?;
-    let exact = |reference: &str| -> Result<git::Snapshot> {
-        let snapshot = git::Snapshot::target(&input.project, reference)?;
-        ensure!(
-            reference == snapshot.commit,
-            "Gate requires a full commit SHA: {reference}"
-        );
-        Ok(snapshot)
-    };
-    let before = exact(base)?;
-    let after = exact(candidate)?;
-    let policy = |snapshot: &git::Snapshot| {
-        snapshot
-            .entries
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.path.rsplit('/').next(),
-                    Some(".claristructignore" | ".claristructheight" | "claristruct.toml")
-                ) || entry.path.starts_with(".github/workflows/")
-            })
-            .map(|entry| (entry.path.clone(), entry.mode.clone(), entry.oid.clone()))
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    ensure!(
-        policy(&before) == policy(&after),
-        "Candidate changes trusted rules, ignore, deferral, height exceptions or CI. A researcher must authorize the policy update separately."
-    );
-    let lists = |snapshot: &git::Snapshot| -> Result<
-        std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>,
-    > {
-        let mut lists = std::collections::BTreeMap::new();
-        for entry in snapshot
-            .entries
-            .iter()
-            .filter(|entry| entry.path.rsplit('/').next() == Some(workspace::DEFER))
-        {
-            let folder = entry.path.rsplit_once('/').map_or("", |(folder, _)| folder);
-            ensure!(
-                entry.valid_path
-                    && entry.mode.starts_with("100")
-                    && snapshot
-                        .entries
-                        .iter()
-                        .any(|e| e.path == workspace::joined(folder, project::CONFIG)
-                            && e.mode.starts_with("100")),
-                "Invalid deferral list at {}; a researcher must authorize policy changes",
-                entry.path
-            );
-            let mut policies = project::Version {
-                commit: None,
-                files: Default::default(),
-            };
-            let ignore = workspace::joined(folder, project::IGNORE);
-            if let Some(rule) = snapshot.entries.iter().find(|e| e.path == ignore) {
-                if let Some(file) = project::Version::read_file(snapshot, rule)? {
-                    policies.files.insert(project::IGNORE.into(), file);
-                }
-            }
-            let allowed = project::scope(&policies)?;
-            let content = String::from_utf8(snapshot.read(entry)?)?;
-            let mut paths = std::collections::BTreeSet::new();
-            for (line, path, valid) in workspace::deferral_entries(&content) {
-                let full = workspace::joined(folder, path);
-                ensure!(
-                    valid
-                        && allowed(path)
-                        && snapshot
-                            .entries
-                            .iter()
-                            .any(|e| e.path == full && e.valid_path && e.mode.starts_with("100"))
-                        && !path.match_indices('/').any(|(at, _)| {
-                            let config = workspace::joined(
-                                folder,
-                                &format!("{}/claristruct.toml", &path[..at]),
-                            );
-                            snapshot.entries.iter().any(|e| e.path == config)
-                        }),
-                    "Invalid deferred path {}:{line}: {path}; a researcher must authorize policy changes",
-                    entry.path
-                );
-                paths.insert(path.to_owned());
-            }
-            lists.insert(entry.path.clone(), (entry.mode.clone(), paths));
+    let mut manifest = serde_json::to_value(data)?;
+    let payloads = directory.join("api/files");
+    fs::create_dir(&payloads)?;
+    let mut changes_by_path = std::collections::BTreeMap::<&str, Vec<_>>::new();
+    for change in &model.changes {
+        if change.category != "excluded" {
+            changes_by_path
+                .entry(&change.path)
+                .or_default()
+                .push(change);
         }
-        Ok(lists)
-    };
-    let trusted = lists(&before)?;
-    for (file, (mode, entries)) in lists(&after)? {
-        ensure!(
-            trusted.get(&file).is_some_and(
-                |(old_mode, old_entries)| mode == *old_mode && entries.is_subset(old_entries)
-            ),
-            "Candidate changes trusted rules by adding or expanding {file}; a researcher must authorize the policy update separately."
-        );
     }
+    for (file, metadata) in model.files.iter().zip(
+        manifest["model"]["files"]
+            .as_array_mut()
+            .context("Expected file catalog")?,
+    ) {
+        let key = project::digest(file.path.as_bytes());
+        let changes = changes_by_path.get(file.path.as_str());
+        let patch = if changes.is_some() {
+            reader::text_diff(file)
+        } else {
+            String::new()
+        };
+        let links = [file.before.as_deref(), file.after.as_deref()].map(|source| {
+            source
+                .filter(|_| {
+                    file.path.ends_with(".md")
+                        || file.path.ends_with(".markdown")
+                        || mdx::is_mdx(&file.path)
+                })
+                .and_then(|source| knowledge::native_links(source, &file.path).ok())
+                .unwrap_or_default()
+        });
+        serde_json::to_writer(
+            fs::File::create(payloads.join(format!("{key}.json")))?,
+            &serde_json::json!({
+                "file": file,
+                "changes": changes.map_or(&[][..], Vec::as_slice),
+                "patch": patch,
+                "links": links,
+            }),
+        )?;
+        if let Some(metadata) = metadata.as_object_mut() {
+            for field in ["before", "after", "image_before", "image_after"] {
+                metadata.remove(field);
+            }
+            metadata.insert("key".into(), key.into());
+            metadata.insert("changed".into(), changes.is_some().into());
+        }
+    }
+    manifest["model"]
+        .as_object_mut()
+        .context("Expected reader model")?
+        .remove("changes");
+    manifest["repository"] = root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+        .into();
+    serde_json::to_writer(
+        fs::File::create(directory.join("api/reader.json"))?,
+        &manifest,
+    )?;
     Ok(())
 }
 
@@ -722,36 +578,6 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Agents {
-            operation,
-            project,
-            apply,
-        } => {
-            let root = project.canonicalize()?;
-            project::git_root(&root)?;
-            let plan = setup::plan(&root, &operation, true)?;
-            if apply {
-                setup::apply(&root, &operation, true, &plan.approval)?;
-            } else {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            }
-            Ok(())
-        }
-        Command::Init {
-            project,
-            agents,
-            preview,
-        } => {
-            let root = project.canonicalize()?;
-            project::git_root(&root)?;
-            let plan = setup::plan(&root, "init", agents)?;
-            if preview {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            } else {
-                setup::apply(&root, "init", agents, &plan.approval)?;
-            }
-            Ok(())
-        }
         Command::Serve {
             input,
             port,
@@ -782,228 +608,51 @@ async fn main() -> Result<()> {
             include_mdx,
             compare_bases,
         } => build(input, &output, &scope, assets, include_mdx, &compare_bases),
-        Command::Read {
-            input,
-            document,
-            object,
-            context,
-            label,
-            changes,
-            json,
-            record,
-            no_record: _,
-        } => {
-            let (root, model) = load_input(&input, None, true, true)?;
-            let result = if let Some(path) = object.as_ref() {
-                let path = path.strip_prefix('/').unwrap_or(path);
-                let current = model
-                    .workspace
-                    .objects
-                    .get(if path.is_empty() { "." } else { path })
-                    .context("Unknown knowledge object")?;
-                let imports = workspace::values(&current.fields).filter_map(|(field, item)| {
-                    if field.kind != workspace::Kind::Import { return None; }
-                    match item {
-                        workspace::Item::Object { path } => model.workspace.objects.get(path).map(|target| serde_json::json!({
-                            "path":target.path, "title":target.title, "interface":target.interface
-                        })),
-                        workspace::Item::External { id } => model.workspace.schema.as_ref().and_then(|schema| schema.external.get(id))
-                            .map(|value| serde_json::json!({"external": id, "declaration":value})),
-                        _ => None,
-                    }
-                }).collect::<Vec<_>>();
-                let contents = workspace::values(&current.fields).filter_map(|(field, item)| {
-                    let workspace::Item::File {path, range, ..} = item else { return None; };
-                    let file = model.files.iter().find(|file| &file.path == path)?;
-                    let source = file.after.as_ref().map(|source| range.as_ref().map_or_else(
-                        || source.clone(), |range| source.lines().skip(range.start-1)
-                            .take(range.end-range.start+1).collect::<Vec<_>>().join("\n")
-                    ));
-                    Some(serde_json::json!({"field":field.name,"path":path,"range":range,"source":source}))
-                }).collect::<Vec<_>>();
-                let mut result =
-                    serde_json::json!({"object":current,"imports":imports,"contents":contents});
-                if context {
-                    result["context"] = reader::maintenance_context(&model, current);
-                }
-                result
-            } else if let Some(key) = label.as_ref() {
-                let (path, label) = key
-                    .split_once("#label:")
-                    .context("Use path.py#label:name")?;
-                let range = model
-                    .labels
-                    .get(&format!("{path}#{label}"))
-                    .context("Unknown label")?;
+        Command::Read { input, path, json } => {
+            let (_, model) = load(&input, None)?;
+            if let Some(path) = path {
                 let file = model
                     .files
                     .iter()
-                    .find(|file| file.path == range.path)
-                    .and_then(|file| file.after.as_deref())
-                    .context("Source unavailable")?;
-                serde_json::json!({"range":range,"source":file.lines().skip(range.start-1).take(range.end-range.start+1).collect::<Vec<_>>().join("\n")})
-            } else if let Some(path) = document.as_ref() {
-                ensure!(
-                    model.workspace.references.contains_key(path)
-                        || model.workspace.schema.as_ref().is_some_and(|schema| schema
-                            .documents
-                            .iter()
-                            .any(|doc| &doc.path == path)),
-                    "Unknown referenced document"
-                );
-                let file = model
-                    .files
-                    .iter()
-                    .find(|file| &file.path == path)
-                    .and_then(|file| file.after.as_deref())
-                    .context("Document unavailable")?;
-                serde_json::json!({"path":path,"source":file,"references":model.workspace.references[path]})
-            } else if changes {
-                serde_json::to_value(&model.changes)?
-            } else {
-                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"input":model.target_selection,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"checks":model.workspace.checks,"diagnostics":model.diagnostics})
-            };
-            if json || object.is_some() {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else if let Some(path) = document.as_ref() {
-                println!(
-                    "{}",
-                    model
-                        .files
-                        .iter()
-                        .find(|file| &file.path == path)
-                        .and_then(|file| file.after.as_deref().or(file.before.as_deref()))
-                        .unwrap_or_default()
-                );
-            } else if label.is_some() {
-                println!(
-                    "```python\n{}\n```",
-                    result["source"].as_str().unwrap_or_default()
-                );
-            } else if changes {
-                for item in &model.changes {
-                    println!(
-                        "- {} {} {}: `{}`",
-                        item.path,
-                        item.side,
-                        item.line.map_or("file".into(), |line| line.to_string()),
-                        item.text
+                    .find(|file| file.path == path && file.present_after)
+                    .context("File is not available in the committed scope")?;
+                if json {
+                    println!("{}", serde_json::to_string(file)?);
+                } else {
+                    print!(
+                        "{}",
+                        file.after
+                            .as_deref()
+                            .context("No readable text for this file")?
                     );
                 }
             } else {
                 println!(
-                    "# {}\n\nBaseline: {}\n\nTarget: {}",
-                    model.title,
-                    model.base.as_deref().unwrap_or("empty tree"),
-                    model.target.as_deref().unwrap_or("unknown commit")
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target":model.target, "base":model.base, "workspace":model.workspace_prefix,
+                        "files":model.files.iter().filter(|file| file.present_after).map(|file| &file.path).collect::<Vec<_>>()
+                    }))?
                 );
-                for name in result["objects"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| item.as_str())
-                {
-                    println!("- {name}");
-                }
-            }
-            if record {
-                evidence::record(
-                    &root.join(&model.workspace_prefix),
-                    &model,
-                    "read",
-                    object
-                        .as_deref()
-                        .or(document.as_deref())
-                        .or(label.as_deref())
-                        .unwrap_or(if changes { "changes" } else { "overview" }),
-                    None,
-                )?;
             }
             Ok(())
         }
-        Command::Check {
-            input,
-            json,
-            gate_base,
-            record,
-            no_record: _,
-        } => {
-            if let Some(base) = gate_base {
-                verify_gate(&input, &base)?;
-            }
-            let (issues, deferred) = if record {
-                let (root, model) = load_input(&input, None, true, true)?;
-                evidence::record(&root, &model, "check", "project", None)?;
-                (model.diagnostics, model.workspace.deferred.len())
-            } else {
-                let (_, _, _, candidate) = capture(&input, input.target.is_none())?;
-                let (workspace, _, _) = reader::inspect(&candidate);
-                (workspace.diagnostics, workspace.deferred.len())
-            };
+        Command::Check { input, json } => {
+            let (_, _, version) = capture(&input)?;
+            let (workspace, _, _) = reader::inspect(&version);
             if json {
-                println!("{}", serde_json::to_string_pretty(&issues)?);
+                println!("{}", serde_json::to_string_pretty(&workspace.diagnostics)?);
             } else {
-                eprintln!(
-                    "Checking {}",
-                    input.target.as_deref().unwrap_or("working directory")
-                );
-                for item in &issues {
+                for item in &workspace.diagnostics {
                     println!("{} {} · {}", item.level, item.path, item.detail);
                 }
             }
-            if deferred != 0 {
-                eprintln!("{deferred} file(s) explicitly deferred");
-            }
             ensure!(
-                issues.iter().all(|item| item.level != "error"),
-                "Integrity checks reported errors"
-            );
-            if issues.iter().any(|item| item.level == "unknown") {
-                eprintln!(
-                    "Analysis incomplete; deterministic checks did not establish full coverage"
-                );
-                std::process::exit(2);
-            }
-            Ok(())
-        }
-        Command::SelfCheck {
-            input,
-            submit,
-            record,
-            no_record,
-        } => {
-            let (root, model) = load_input(&input, None, false, true)?;
-            if submit {
-                ensure!(!no_record, "--submit requires recording");
-                let mut data = String::new();
-                io::stdin().take(2_097_153).read_to_string(&mut data)?;
-                ensure!(data.len() <= 2_097_152, "Response is too large");
-                evidence::record(
-                    &root.join(&model.workspace_prefix),
-                    &model,
-                    "self-check",
-                    "submitted",
-                    Some(serde_json::from_str(&data)?),
-                )?;
-            } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&evidence::tasks(&model))?
-                );
-                if record {
-                    evidence::record(&root, &model, "self-check", "tasks", None)?;
-                }
-            }
-            Ok(())
-        }
-        Command::Status { input } => {
-            let (_, model) = load(&input, None)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "base":model.base, "target":model.target, "base_strategy":model.base_strategy,
-                    "fingerprint":model.fingerprint, "change_count":model.changes.len(), "work_record":model.work_record
-                }))?
+                !workspace
+                    .diagnostics
+                    .iter()
+                    .any(|item| item.level == "error"),
+                "Repository descriptors contain errors"
             );
             Ok(())
         }

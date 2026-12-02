@@ -1,6 +1,6 @@
 <script lang="ts">
-  let { url, packaged, title, line, jump, marks, onfocus, onlink }: {
-    url: string; packaged: boolean; title: string; line?: number; jump: number; marks: [number, 'document' | 'linked' | 'deleted'][];
+  let { url, player = './mdx/player.html', packaged, title, line, jump, marks, onfocus, onlink }: {
+    url: string; player?: string; packaged: boolean; title: string; line?: number; jump: number; marks: [number, 'document' | 'linked' | 'deleted'][];
     onfocus: (line: number) => void; onlink: (href: string, line: number) => void
   } = $props()
   let frame = $state<HTMLIFrameElement>()
@@ -53,7 +53,7 @@
 
 <svelte:window onmessage={receive} />
 {#if error}<p role="alert">{error}</p>{/if}
-<iframe title={title} src={packaged ? './mdx/player.html' : url} sandbox="allow-scripts" referrerpolicy="no-referrer"
+<iframe title={title} src={packaged ? player : url} sandbox="allow-scripts" referrerpolicy="no-referrer"
   bind:this={frame} style:height={height + 'px'} onload={load}></iframe>
 <style>
   iframe { display:block; width:100%; border:0; background:transparent }

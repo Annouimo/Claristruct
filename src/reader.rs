@@ -54,7 +54,6 @@ pub struct Model {
     pub target_selection: String,
     pub base_strategy: &'static str,
     pub renames: Vec<(String, String)>,
-    pub work_record: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -231,16 +230,10 @@ pub fn inspect(
             format!("{error:#}"),
         ));
     }
-    crate::workspace::set_check(&mut model, "structure", true);
     (model, symbols.definitions, symbols.labels)
 }
 
-pub fn build(
-    base: Option<&Version>,
-    target: &Version,
-    include_record: bool,
-    _publication: Option<&str>,
-) -> Result<Model> {
+pub fn build(base: Option<&Version>, target: &Version) -> Result<Model> {
     use crate::{workspace, workspace::Workspace};
     let empty = Version {
         commit: None,
@@ -261,8 +254,8 @@ pub fn build(
         let scope = if old_side { &old_scope } else { &new_scope };
         scope.as_ref().is_ok_and(|scope| scope(path))
     };
-    let (mut workspace, definitions, labels) = inspect(target);
-    let (mut baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
+    let (workspace, definitions, labels) = inspect(target);
+    let (baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
         let (ws, defs, labels) = inspect(base);
         (Some(ws), defs, labels)
     } else {
@@ -306,27 +299,19 @@ pub fn build(
         }
         let mut add = |side, line: Option<usize>, text, target_anchor| {
             let refs = |model: &Workspace| {
-                let mut location = path.as_str();
-                while let Some(via) = model
-                    .coverage
-                    .get(location)
-                    .and_then(|record| record.via.as_deref())
-                {
-                    location = via;
-                }
+                let location = path.as_str();
                 model
                     .references
                     .get(location)
                     .into_iter()
                     .flatten()
                     .filter(|reference| {
-                        location != path
-                            || line.is_none_or(|n| {
-                                reference
-                                    .range
-                                    .as_ref()
-                                    .is_none_or(|range| (range.start..=range.end).contains(&n))
-                            })
+                        line.is_none_or(|n| {
+                            reference
+                                .range
+                                .as_ref()
+                                .is_none_or(|range| (range.start..=range.end).contains(&n))
+                        })
                     })
                     .map(|reference| reference.object.clone())
                     .collect::<BTreeSet<_>>()
@@ -426,24 +411,6 @@ pub fn build(
             );
         }
     }
-    let change_status = if base.is_none() {
-        "not_run"
-    } else if baseline_workspace
-        .as_ref()
-        .is_none_or(|past| past.schema.is_none())
-        || workspace.schema.is_none()
-        || changes
-            .iter()
-            .any(|change| change.category == "unassociated")
-    {
-        "unknown"
-    } else {
-        "passed"
-    };
-    workspace.checks.insert("changes", change_status);
-    if let Some(old) = &mut baseline_workspace {
-        old.checks.insert("changes", change_status);
-    }
     let knowledge_changes =
         knowledge_changes(baseline_workspace.as_ref(), &workspace, &files, &changes);
     let mut item_matches = BTreeMap::new();
@@ -471,16 +438,6 @@ pub fn build(
         .as_ref()
         .and_then(|schema| schema.title.clone())
         .unwrap_or_else(|| "Claristruct".into());
-    let work_record = if include_record {
-        target
-            .files
-            .get(project::RECORD)
-            .and_then(|f| f.text.as_deref())
-            .and_then(|text| crate::evidence::parse(text).ok())
-            .and_then(|record| serde_json::to_value(record).ok())
-    } else {
-        None
-    };
     Ok(Model {
         title,
         base: old.commit.clone(),
@@ -505,7 +462,6 @@ pub fn build(
         target_selection: String::new(),
         base_strategy: "",
         renames: vec![],
-        work_record,
     })
 }
 
@@ -541,45 +497,36 @@ fn identity(file: Option<&project::File>) -> String {
     .unwrap_or_else(|| "absent".into())
 }
 
-pub fn text_diff(model: &Model, path: Option<&str>) -> String {
-    let changed = model
-        .changes
-        .iter()
-        .map(|item| item.path.as_str())
-        .collect::<BTreeSet<_>>();
+pub fn text_diff(file: &DisplayFile) -> String {
     let mut result = String::new();
-    for file in model.files.iter().filter(|file| {
-        changed.contains(file.path.as_str()) && path.is_none_or(|path| path == file.path)
-    }) {
-        let before = if file.present_before {
-            format!("a/{}", file.path)
-        } else {
-            "/dev/null".into()
-        };
-        let after = if file.present_after {
-            format!("b/{}", file.path)
-        } else {
-            "/dev/null".into()
-        };
-        let original = file
-            .before
-            .as_deref()
-            .or((!file.present_before).then_some(""));
-        let current = file
-            .after
-            .as_deref()
-            .or((!file.present_after).then_some(""));
-        if let (Some(a), Some(b)) = (original, current) {
-            result.push_str(
-                &TextDiff::from_lines(a, b)
-                    .unified_diff()
-                    .header(&before, &after)
-                    .to_string(),
-            );
-        }
-        if original == current || original.is_none() || current.is_none() {
-            result.push_str(&format!("{:?}  {}\n", file.path, file.identity));
-        }
+    let before = if file.present_before {
+        format!("a/{}", file.path)
+    } else {
+        "/dev/null".into()
+    };
+    let after = if file.present_after {
+        format!("b/{}", file.path)
+    } else {
+        "/dev/null".into()
+    };
+    let original = file
+        .before
+        .as_deref()
+        .or((!file.present_before).then_some(""));
+    let current = file
+        .after
+        .as_deref()
+        .or((!file.present_after).then_some(""));
+    if let (Some(a), Some(b)) = (original, current) {
+        result.push_str(
+            &TextDiff::from_lines(a, b)
+                .unified_diff()
+                .header(&before, &after)
+                .to_string(),
+        );
+    }
+    if original == current || original.is_none() || current.is_none() {
+        result.push_str(&format!("{:?}  {}\n", file.path, file.identity));
     }
     result
 }
@@ -730,62 +677,6 @@ fn knowledge_changes(
         );
     }
     result
-}
-
-pub fn maintenance_context(model: &Model, current: &crate::workspace::Object) -> serde_json::Value {
-    use serde_json::json;
-    let workspace = &model.workspace;
-    let summary = |object: &crate::workspace::Object| {
-        json!({
-            "path": object.path, "title": object.title, "interface": object.interface,
-            "scope": workspace.coverage.iter().filter(|(_, value)| value.owner.as_deref() == Some(&object.path))
-                .map(|(path, _)| path).collect::<Vec<_>>()
-        })
-    };
-    let parent = current
-        .parent
-        .as_ref()
-        .and_then(|path| workspace.objects.get(path))
-        .map(&summary);
-    let children = workspace
-        .order
-        .iter()
-        .filter_map(|path| workspace.objects.get(path))
-        .filter(|object| object.parent.as_deref() == Some(&current.path))
-        .map(&summary)
-        .collect::<Vec<_>>();
-    let documents = workspace
-        .schema
-        .iter()
-        .flat_map(|schema| &schema.documents)
-        .filter_map(|doc| {
-            let file = model.files.iter().find(|file| file.path == doc.path)?;
-            Some(json!({"title":doc.title,"path":doc.path,"source":file.after.as_ref()?}))
-        })
-        .collect::<Vec<_>>();
-    let diagnostics = workspace
-        .diagnostics
-        .iter()
-        .filter(|item| {
-            item.path == project::CONFIG
-                || workspace
-                    .coverage
-                    .get(&item.path)
-                    .is_some_and(|coverage| coverage.owner.as_deref() == Some(&current.path))
-                || workspace
-                    .references
-                    .get(&item.path)
-                    .is_some_and(|uses| uses.iter().any(|item| item.object == current.path))
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "target": model.target, "base": model.base, "workspace": model.workspace_prefix,
-        "schema": workspace.schema, "documents": documents, "checks": workspace.checks,
-        "reading_height": workspace.reading_heights.get(&current.path), "input": model.target_selection,
-        "scope": summary(current)["scope"], "parent": parent, "children": children,
-        "diagnostics": diagnostics,
-        "changes": model.changes.iter().filter(|change| change.category != "excluded" && change.objects.contains(&current.path)).collect::<Vec<_>>()
-    })
 }
 
 #[cfg(test)]

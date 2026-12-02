@@ -34,6 +34,9 @@ jobs:
       - run: npm run build --prefix frontend
       - run: cargo test --locked --features embedded-ui --target ${{ matrix.target }}
       - run: cargo build --locked --release --features embedded-ui --target ${{ matrix.target }}
+      - name: Verify committed snapshot reading
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-committed-snapshots.py target/${{ matrix.target }}/release/claristruct
       - name: Package and smoke test
         shell: python
         env:

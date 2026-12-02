@@ -7,12 +7,10 @@ scope = "无外力条件下的粒子运动"
 [[fields]]
 name = "name"
 type = "title"
-required = true
 
 [[fields]]
 name = "contract"
 type = "interface"
-required = true
 
 [[fields]]
 name = "uses"
@@ -29,11 +27,7 @@ type = "record"
 multiple = true
 label = "设计与验证"
 fields = [
-  { name = "claim", type = "text", required = true },
+  { name = "claim", type = "text" },
   { name = "implementation", type = "code", multiple = true },
   { name = "verification", type = "code", multiple = true },
 ]
-
-[[fields]]
-name = "following"
-type = "next"

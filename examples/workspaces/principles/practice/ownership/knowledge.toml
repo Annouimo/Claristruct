@@ -2,5 +2,4 @@ heading = "权威来源"
 conclusion = "在最小适用范围维护每项有效认识。"
 explanation = "notes.md"
 adopts = ["external:shared_practice"]
-after = "../verification"
 draft_notes = "项目正在检验哪些原则值得跨工程共享。"

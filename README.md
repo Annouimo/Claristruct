@@ -22,4 +22,20 @@ Claristruct 是一个阅读优先的仓库浏览器。继承成熟代码编辑�
 
 实际研究案例：[electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真。先让工具顺手，再回到实际研究。知识工程方法可以继续探索，不把整个研究路线强加给软件。
 
-当前分支进入 Alpha 7 重构，代码起点仍为 Alpha 6；本文描述当前产品方向，不代表所有目标均已实现。旧版使用和技术细节可查阅 [Alpha 6 历史](https://github.com/Annouimo/Claristruct/tree/v0.2.0-alpha.6)。
+## 启动与构建
+
+需要 Git、稳定版 Rust 和 Node.js 24。在 Claristruct 源码目录执行：
+
+```sh
+npm ci --prefix frontend
+npm run build --prefix frontend
+cargo build --locked --release --features embedded-ui
+```
+
+```sh
+target/release/claristruct serve --project /path/to/repo --target HEAD --port 4173
+target/release/claristruct build --project /path/to/repo --base BASE_SHA --target TARGET_SHA --scope . --output ./site
+python3 -m http.server 4173 --directory ./site
+```
+
+本地打开 `http://127.0.0.1:4173/`。省略 `--base` 可阅读单个快照。指定仓库子目录可以收窄阅读或发布范围。发布前请检查静态输出：其文件包含范围内的新旧快照和阅读所需数据。查看[知识协议](KNOWLEDGE-WORKSPACE.md)、[阅读指南](guides/user.md)和[开发与验收](DEVELOPMENT.md)。

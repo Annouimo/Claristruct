@@ -1,6 +1,6 @@
 [package]
 name = "claristruct"
-version = "0.2.0-alpha.6"
+version = "0.2.0-alpha.7.repository-reader"
 edition = "2024"
 publish = false
 
@@ -33,6 +33,3 @@ base64 = "0.23"
 
 [features]
 embedded-ui = []
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }

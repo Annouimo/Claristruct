@@ -8,7 +8,6 @@ source = "https://github.com/Annouimo/knowledge"
 [[fields]]
 name = "heading"
 type = "title"
-required = true
 
 [[fields]]
 name = "conclusion"
@@ -32,7 +31,3 @@ type = "reference"
 name = "draft_notes"
 type = "text"
 display = false
-
-[[fields]]
-name = "after"
-type = "next"

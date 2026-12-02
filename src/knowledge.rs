@@ -13,6 +13,7 @@ pub struct Range {
 #[derive(Serialize, Clone)]
 pub struct Definition {
     pub name: String,
+    pub qualified_name: String,
     pub path: String,
     pub start: usize,
     pub end: usize,
@@ -45,12 +46,6 @@ pub fn warning(level: &'static str, path: &str, detail: impl Into<String>) -> Di
 }
 
 impl Diagnostic {
-    pub fn at(mut self, category: &'static str, focus: Option<usize>) -> Self {
-        self.category = category;
-        self.focus = focus.or(self.focus);
-        self
-    }
-
     pub fn field(mut self, name: &str) -> Self {
         self.field = Some(name.to_owned());
         self
@@ -83,19 +78,23 @@ pub fn analyze(files: &BTreeMap<String, File>) -> Knowledge {
         };
         match python::extract(source, |_, _| None) {
             Ok(index) if !index.partial => {
-                let definitions = index
-                    .symbols
-                    .into_iter()
-                    .map(|symbol| Definition {
+                let mut definitions = Vec::<Definition>::new();
+                for symbol in index.symbols {
+                    let qualified_name = symbol.parent.map_or_else(
+                        || symbol.name.clone(),
+                        |parent| format!("{}.{}", definitions[parent].qualified_name, symbol.name),
+                    );
+                    definitions.push(Definition {
                         name: symbol.name,
+                        qualified_name,
                         path: file.path.clone(),
                         start: symbol.span.line,
                         end: symbol.span.end_line,
                         signature: symbol.signature,
                         signature_start: symbol.signature_start,
                         comment: symbol.docstring,
-                    })
-                    .collect();
+                    });
+                }
                 result.definitions.insert(file.path.clone(), definitions);
                 labels(&file.path, source, &mut result);
             }

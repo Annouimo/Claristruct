@@ -4,7 +4,6 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Command,
@@ -12,12 +11,6 @@ use std::{
 
 pub const GUIDE: &str = include_str!("../guides/agent.md");
 pub const USER_GUIDE: &str = include_str!("../guides/user.md");
-const BEGIN: &str = "<!-- claristruct-workflow -->";
-const END: &str = "<!-- /claristruct-workflow -->";
-const LEGACY: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nRun `claristruct read`, modify the project, then run `claristruct check` and `claristruct self-check`. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms the completed review in the local interface.\n<!-- /claristruct-workflow -->";
-const LEGACY_GUIDE: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nUse `claristruct guide --agent` for the installed version's offline workflow. Resolve integrity errors and hand unresolved design questions to the human reviewer. Only a human confirms a completed review.\n<!-- /claristruct-workflow -->";
-const MANAGED: &str = "<!-- claristruct-workflow -->\n## Claristruct workflow\n\nUse `claristruct guide --agent` for the installed version's offline workflow. Resolve integrity errors and hand unresolved design questions to the project maintainer. Engineering decisions and merge happen outside Claristruct.\n<!-- /claristruct-workflow -->";
-
 #[derive(Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -303,146 +296,4 @@ pub fn pick() -> Result<Option<String>> {
             .trim_end_matches(['\r', '\n'])
             .to_owned(),
     ))
-}
-
-#[derive(Serialize)]
-pub struct Change {
-    pub file: &'static str,
-    pub before: Option<String>,
-    pub after: String,
-}
-#[derive(Serialize)]
-pub struct Plan {
-    pub state: &'static str,
-    pub changes: Vec<Change>,
-    pub approval: String,
-}
-
-pub fn plan(root: &Path, mode: &str, agent: bool) -> Result<Plan> {
-    ensure!(
-        matches!(mode, "init" | "status" | "update" | "remove"),
-        "Unknown setup operation"
-    );
-    let mut changes = Vec::new();
-    let agents = read_regular(&root.join("AGENTS.md"))?;
-    let text = agents.as_deref().unwrap_or_default();
-    let before = text.find(BEGIN);
-    let after = text.find(END).map(|end| end + END.len());
-    let managed = match (before, after) {
-        (None, None) => None,
-        (Some(a), Some(b))
-            if a < b && text.matches(BEGIN).count() == 1 && text.matches(END).count() == 1 =>
-        {
-            Some((a, b, &text[a..b]))
-        }
-        _ => anyhow::bail!(
-            "AGENTS.md has duplicate or broken Claristruct markers. Repair the markers manually"
-        ),
-    };
-    let state = match managed {
-        None => "absent",
-        Some((_, _, content)) if content.replace("\r\n", "\n") == MANAGED => "current",
-        Some((_, _, content))
-            if [LEGACY, LEGACY_GUIDE].contains(&content.replace("\r\n", "\n").as_str()) =>
-        {
-            "legacy"
-        }
-        _ => "conflict",
-    };
-    if mode == "init" {
-        for (file, content) in [
-            (
-                project::CONFIG,
-                concat!(
-                    "[[fields]]\nname = 'title'\ntype = 'title'\nrequired = true\n",
-                    "\n[[fields]]\nname = 'interface'\ntype = 'interface'\n",
-                    "\n[[fields]]\nname = 'document'\ntype = 'document'\n",
-                    "\n[[fields]]\nname = 'implementation'\ntype = 'code'\nmultiple = true\n",
-                    "\n[[fields]]\nname = 'next'\ntype = 'next'\n",
-                ),
-            ),
-            (
-                project::IGNORE,
-                "# All project changes remain in scope unless explicitly excluded.\n",
-            ),
-        ] {
-            if read_regular(&root.join(file))?.is_none() {
-                changes.push(Change {
-                    file,
-                    before: None,
-                    after: content.into(),
-                });
-            }
-        }
-    }
-    if mode == "update" || mode == "remove" || (mode == "init" && agent) {
-        ensure!(
-            state != "conflict",
-            "The managed AGENTS.md block was edited. Preserve it and resolve the conflict manually"
-        );
-        let separator = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let replacement = if mode == "remove" {
-            String::new()
-        } else {
-            MANAGED.replace("\n", separator)
-        };
-        let updated = match managed {
-            Some(_) if state == "current" && mode != "remove" => text.to_owned(),
-            Some((start, end, _)) => format!("{}{replacement}{}", &text[..start], &text[end..]),
-            None if mode != "remove" => format!(
-                "{text}{}{replacement}{separator}",
-                if text.is_empty() { "" } else { separator }
-            ),
-            None => text.to_owned(),
-        };
-        if updated != text {
-            changes.push(Change {
-                file: "AGENTS.md",
-                before: agents,
-                after: updated,
-            });
-        }
-    }
-    let approval = project::digest(&serde_json::to_vec(&(root, mode, agent, &changes))?);
-    Ok(Plan {
-        state,
-        changes,
-        approval,
-    })
-}
-
-pub fn apply(root: &Path, mode: &str, agent: bool, approval: &str) -> Result<()> {
-    let _lock = project::lock(root)?;
-    let updated = plan(root, mode, agent)?;
-    ensure!(
-        updated.approval == approval,
-        "Files changed after the preview. Review a fresh preview"
-    );
-    for change in updated.changes {
-        let path = project::safe_path(root, change.file)?;
-        let mut temp = tempfile::NamedTempFile::new_in(root)?;
-        temp.write_all(change.after.as_bytes())?;
-        temp.as_file().sync_all()?;
-        ensure!(
-            read_regular(&path)? == change.before,
-            "{} changed during initialization; review a new preview",
-            change.file
-        );
-        if change.before.is_none() {
-            temp.persist_noclobber(path)?;
-        } else {
-            temp.as_file()
-                .set_permissions(fs::metadata(&path)?.permissions())?;
-            temp.persist(path)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_regular(path: &Path) -> Result<Option<String>> {
-    if project::regular(path)? {
-        Ok(Some(fs::read_to_string(path)?))
-    } else {
-        Ok(None)
-    }
 }
