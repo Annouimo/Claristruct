@@ -3,7 +3,6 @@ mod distribution;
 mod evidence;
 mod frontend;
 mod git;
-mod grouping;
 mod knowledge;
 mod launcher;
 mod mdx;
@@ -11,6 +10,7 @@ mod project;
 mod python;
 mod reader;
 mod setup;
+mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -118,6 +118,9 @@ enum Command {
         input: Input,
         #[arg(long)]
         document: Option<String>,
+        /// Read one object and its direct knowledge interfaces.
+        #[arg(long)]
+        object: Option<String>,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -238,33 +241,27 @@ fn load_with_record(
             }
         }
     };
+    ensure!(
+        publishing.is_none_or(|scope| scope == "."),
+        "Select a workspace with --project; a static bundle requires --scope ."
+    );
+    let prefix = workspace::location(&root, &input.project, |path| {
+        committed
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.entries.iter().any(|entry| entry.path == path))
+    })?;
     let target = match committed {
-        Some(snapshot) => Version::committed(snapshot)?,
-        None => Version::working(&root)?,
+        Some(snapshot) => Version::committed_in(snapshot, &prefix)?,
+        None => Version::working_in(&root, &prefix)?,
     };
-    if let Some(scope) = publishing {
-        ensure!(
-            scope == "."
-                || !scope.starts_with('/')
-                    && scope
-                        .split('/')
-                        .all(|part| !matches!(part, "" | "." | ".."))
-                    && !scope.contains('\\'),
-            "Use a relative path or '.' for the publication scope"
-        );
-        ensure!(
-            scope == "."
-                || target.files.keys().any(|path| path == scope
-                    || path
-                        .strip_prefix(scope)
-                        .is_some_and(|rest| rest.starts_with('/'))),
-            "Publication scope is empty"
-        );
-    }
     let baseline = baseline
-        .map(|reference| git::Snapshot::open(&root, &reference).and_then(Version::committed))
+        .map(|reference| {
+            git::Snapshot::open(&root, &reference)
+                .and_then(|snapshot| Version::committed_in(snapshot, &prefix))
+        })
         .transpose()?;
     let mut model = reader::build(baseline.as_ref(), &target, include_record, publishing)?;
+    model.workspace_prefix = prefix;
     model.base_selection = input.base.clone().unwrap_or_else(|| {
         if publishing.is_some() {
             "empty".into()
@@ -277,6 +274,12 @@ fn load_with_record(
     if let (Some(base), Some(target)) = (&model.base, &model.target) {
         model.renames = git::renames(&root, base, target)?
             .into_iter()
+            .filter_map(|(from, to)| {
+                Some((
+                    workspace::relative(&from, &model.workspace_prefix)?,
+                    workspace::relative(&to, &model.workspace_prefix)?,
+                ))
+            })
             .filter(|(from, to)| {
                 model.files.iter().any(|f| &f.path == from && !f.excluded)
                     && model.files.iter().any(|f| &f.path == to && !f.excluded)
@@ -480,7 +483,7 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     if !frame {
-        headers.insert(header::CONTENT_SECURITY_POLICY,"frame-src 'self'; default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
+        headers.insert(header::CONTENT_SECURITY_POLICY,"frame-src 'self'; img-src data:; default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
     }
     headers.insert("x-dns-prefetch-control", "off".parse().unwrap());
     if api {
@@ -675,7 +678,8 @@ async fn main() -> Result<()> {
             project,
             apply,
         } => {
-            let root = project::git_root(&project)?;
+            let root = project.canonicalize()?;
+            project::git_root(&root)?;
             let plan = setup::plan(&root, &operation, true)?;
             if apply {
                 setup::apply(&root, &operation, true, &plan.approval)?;
@@ -689,7 +693,8 @@ async fn main() -> Result<()> {
             agents,
             preview,
         } => {
-            let root = project::git_root(&project)?;
+            let root = project.canonicalize()?;
+            project::git_root(&root)?;
             let plan = setup::plan(&root, "init", agents)?;
             if preview {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -729,6 +734,7 @@ async fn main() -> Result<()> {
         Command::Read {
             mut input,
             document,
+            object,
             label,
             changes,
             json,
@@ -737,11 +743,42 @@ async fn main() -> Result<()> {
         } => {
             input.worktree |= input.target.is_none();
             let (root, model) = load(&input, None)?;
-            let result = if let Some(key) = label.as_ref() {
+            let result = if let Some(path) = object.as_ref() {
+                let path = path.strip_prefix('/').unwrap_or(path);
+                let current = model
+                    .workspace
+                    .objects
+                    .get(if path.is_empty() { "." } else { path })
+                    .context("Unknown knowledge object")?;
+                let imports = workspace::values(&current.fields).filter_map(|(field, item)| {
+                    if field.kind != workspace::Kind::Import { return None; }
+                    match item {
+                        workspace::Item::Object { path } => model.workspace.objects.get(path).map(|target| serde_json::json!({
+                            "path":target.path, "title":target.title, "interface":target.interface
+                        })),
+                        workspace::Item::External { id } => model.workspace.schema.as_ref().and_then(|schema| schema.external.get(id))
+                            .map(|value| serde_json::json!({"external": id, "declaration":value})),
+                        _ => None,
+                    }
+                }).collect::<Vec<_>>();
+                let contents = workspace::values(&current.fields).filter_map(|(field, item)| {
+                    let workspace::Item::File {path, range} = item else { return None; };
+                    let file = model.files.iter().find(|file| &file.path == path)?;
+                    let source = file.after.as_ref().map(|source| range.as_ref().map_or_else(
+                        || source.clone(), |range| source.lines().skip(range.start-1)
+                            .take(range.end-range.start+1).collect::<Vec<_>>().join("\n")
+                    ));
+                    Some(serde_json::json!({"field":field.name,"path":path,"range":range,"source":source}))
+                }).collect::<Vec<_>>();
+                serde_json::json!({"object":current,"imports":imports,"contents":contents})
+            } else if let Some(key) = label.as_ref() {
+                let (path, label) = key
+                    .split_once("#label:")
+                    .context("Use path.py#label:name")?;
                 let range = model
                     .labels
-                    .get(key)
-                    .context("Unknown label. Use path.py#label")?;
+                    .get(&format!("{path}#{label}"))
+                    .context("Unknown label")?;
                 let file = model
                     .files
                     .iter()
@@ -750,19 +787,23 @@ async fn main() -> Result<()> {
                     .context("Source unavailable")?;
                 serde_json::json!({"range":range,"source":file.lines().skip(range.start-1).take(range.end-range.start+1).collect::<Vec<_>>().join("\n")})
             } else if let Some(path) = document.as_ref() {
-                let foci = model
-                    .foci
+                ensure!(
+                    model.workspace.references.contains_key(path),
+                    "Unknown referenced document"
+                );
+                let file = model
+                    .files
                     .iter()
-                    .filter(|focus| focus.document.as_ref() == Some(path))
-                    .collect::<Vec<_>>();
-                ensure!(!foci.is_empty(), "Unknown document");
-                serde_json::to_value(foci)?
+                    .find(|file| &file.path == path)
+                    .and_then(|file| file.after.as_deref())
+                    .context("Document unavailable")?;
+                serde_json::json!({"path":path,"source":file,"references":model.workspace.references[path]})
             } else if changes {
                 serde_json::to_value(&model.changes)?
             } else {
-                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"documents":model.foci.iter().filter_map(|focus| focus.document.as_ref()).collect::<std::collections::BTreeSet<_>>(),"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"diagnostics":model.diagnostics})
+                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"diagnostics":model.diagnostics})
             };
-            if json {
+            if json || object.is_some() {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else if let Some(path) = document.as_ref() {
                 println!(
@@ -796,7 +837,7 @@ async fn main() -> Result<()> {
                     model.base.as_deref().unwrap_or("empty tree"),
                     model.target.as_deref().unwrap_or("worktree")
                 );
-                for name in result["documents"]
+                for name in result["objects"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -807,11 +848,12 @@ async fn main() -> Result<()> {
             }
             if record {
                 evidence::record(
-                    &root,
+                    &root.join(&model.workspace_prefix),
                     &model,
                     "read",
-                    document
+                    object
                         .as_deref()
+                        .or(document.as_deref())
                         .or(label.as_deref())
                         .unwrap_or(if changes { "changes" } else { "overview" }),
                     None,
@@ -841,6 +883,12 @@ async fn main() -> Result<()> {
                 model.diagnostics.iter().all(|item| item.level != "error"),
                 "Integrity checks reported errors"
             );
+            if model.diagnostics.iter().any(|item| item.level == "unknown") {
+                eprintln!(
+                    "Analysis incomplete; deterministic checks did not establish full coverage"
+                );
+                std::process::exit(2);
+            }
             Ok(())
         }
         Command::SelfCheck {
@@ -857,7 +905,7 @@ async fn main() -> Result<()> {
                 io::stdin().take(2_097_153).read_to_string(&mut data)?;
                 ensure!(data.len() <= 2_097_152, "Response is too large");
                 evidence::record(
-                    &root,
+                    &root.join(&model.workspace_prefix),
                     &model,
                     "self-check",
                     "submitted",

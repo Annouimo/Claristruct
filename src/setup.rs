@@ -212,8 +212,21 @@ pub fn doctor(root: Option<&Path>, assets: Option<PathBuf>) -> Vec<Check> {
     if let Some(path) = root {
         match git::Snapshot::open(path, "HEAD").and_then(project::Version::committed) {
             Ok(version) => {
-                let scope = project::scope(&version).is_ok();
-                let config = project::config(&version).is_ok();
+                let scoped = project::git_root(path)
+                    .and_then(|root| {
+                        crate::workspace::location(&root, path, |path| {
+                            version.files.contains_key(path)
+                        })
+                    })
+                    .map(|prefix| crate::workspace::restricted(version, &prefix));
+                let scope = scoped
+                    .as_ref()
+                    .is_ok_and(|version| project::scope(version).is_ok());
+                let config = scoped.is_ok_and(|version| {
+                    crate::workspace::inspect(&version, &Default::default(), &|_| false)
+                        .schema
+                        .is_some()
+                });
                 let git_dir = project::git_root(path).and_then(|root| project::git_dir(&root));
                 let writing = git_dir.is_ok_and(|path| {
                     path.is_dir()
@@ -332,7 +345,13 @@ pub fn plan(root: &Path, mode: &str, agent: bool) -> Result<Plan> {
         for (file, content) in [
             (
                 project::CONFIG,
-                "# Optional ordered lecture paths, relative to this repository.\n# documents = [\"docs/design.md\"]\n",
+                concat!(
+                    "[[fields]]\nname = 'title'\ntype = 'title'\nrequired = true\n",
+                    "\n[[fields]]\nname = 'interface'\ntype = 'interface'\n",
+                    "\n[[fields]]\nname = 'document'\ntype = 'document'\n",
+                    "\n[[fields]]\nname = 'implementation'\ntype = 'code'\nmultiple = true\n",
+                    "\n[[fields]]\nname = 'next'\ntype = 'next'\n",
+                ),
             ),
             (
                 project::IGNORE,

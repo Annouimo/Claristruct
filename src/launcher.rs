@@ -105,7 +105,7 @@ async fn action(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Reading session is unavailable"))?
                 .as_ref()
-                .map(|project| project.root.clone())
+                .map(|project| project.root.join(&project.model.workspace_prefix))
                 .context("Open a repository first")
         };
         let result = match action {
@@ -114,7 +114,8 @@ async fn action(
                     path.is_absolute(),
                     "Enter an absolute path to the repository"
                 );
-                let root = project::git_root(&path)?;
+                let root = path.canonicalize()?;
+                project::git_root(&root)?;
                 let reader = App::open(Input {
                     project: root.clone(),
                     base: None,

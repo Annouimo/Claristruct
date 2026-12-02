@@ -1,8 +1,4 @@
-use crate::{
-    knowledge::{Definition, Range},
-    project::File,
-    python::Span,
-};
+use crate::{project::File, python::Span};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use tree_sitter::Node;
@@ -16,27 +12,10 @@ pub struct Annotation {
     pub plain: String,
 }
 
-#[derive(Clone, Serialize)]
-pub struct ContextFact {
-    pub range: Range,
-    pub kind: &'static str,
-    pub required: bool,
-    pub evidence: &'static str,
-}
-
-struct SyntaxFact {
-    start: usize,
-    end: usize,
-    owner: Option<usize>,
-    kind: &'static str,
-}
-
 #[derive(Default, Serialize)]
 pub struct FileAnalysis {
     pub annotations: Vec<Annotation>,
     pub complete: bool,
-    #[serde(skip)]
-    facts: Vec<SyntaxFact>,
 }
 
 pub fn files<'a>(files: impl Iterator<Item = &'a File>) -> BTreeMap<String, FileAnalysis> {
@@ -72,7 +51,7 @@ fn python(source: &str) -> FileAnalysis {
     while let Some(node) = pending.pop() {
         let span = Span::from(node);
         let owner = enclosing(node);
-        let kind = match node.kind() {
+        match node.kind() {
             "comment" => {
                 let raw = &source[node.byte_range()];
                 let plain = raw.trim_start_matches('#').trim();
@@ -115,30 +94,11 @@ fn python(source: &str) -> FileAnalysis {
                 });
                 continue;
             }
-            "assignment" | "augmented_assignment" | "named_expression" => Some("local assignment"),
-            "if_statement" | "for_statement" | "while_statement" | "with_statement"
-            | "try_statement" | "match_statement" => Some("control header"),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            let end = if kind == "control header" {
-                node.child_by_field_name("body")
-                    .or_else(|| node.child_by_field_name("consequence"))
-                    .map_or(span.line, |body| body.start_position().row.max(span.line))
-            } else {
-                span.end_line
-            };
-            analysis.facts.push(SyntaxFact {
-                start: span.line,
-                end,
-                owner,
-                kind,
-            });
+            _ => {}
         }
         pending.extend(node.named_children(&mut node.walk()));
     }
     analysis.annotations.sort_by_key(|item| item.span.start);
-    analysis.facts.sort_by_key(|item| (item.start, item.end));
     analysis
 }
 
@@ -198,67 +158,6 @@ fn docstring(node: Node<'_>, source: &str) -> bool {
         == Some(statement)
 }
 
-pub fn context(
-    ranges: &[Range],
-    source: &BTreeMap<String, FileAnalysis>,
-    definitions: &BTreeMap<String, Vec<Definition>>,
-) -> Vec<ContextFact> {
-    let mut found = BTreeMap::new();
-    for range in ranges {
-        let Some(syntax) = source.get(&range.path).filter(|source| source.complete) else {
-            continue;
-        };
-        let enclosing = crate::grouping::owner(&range.path, range.start, definitions);
-        let mut insert = |start, end, kind, required| {
-            found.insert(
-                (range.path.clone(), start, end, kind),
-                ContextFact {
-                    range: Range {
-                        path: range.path.clone(),
-                        start,
-                        end,
-                    },
-                    kind,
-                    required,
-                    evidence: "Tree-sitter syntax; necessity is a reading candidate",
-                },
-            );
-        };
-        if let Some(definition) = enclosing {
-            insert(
-                definition.signature_start,
-                definition.signature_start + definition.signature.lines().count().saturating_sub(1),
-                "enclosing declaration",
-                true,
-            );
-            if definition.end.saturating_sub(definition.start) < 12 {
-                insert(definition.start, definition.end, "short declaration", false);
-            }
-            for annotation in syntax.annotations.iter().filter(|item| {
-                item.owner_line == Some(definition.start) && item.kind == "docstring"
-            }) {
-                insert(
-                    annotation.span.line,
-                    annotation.span.end_line,
-                    "local contract",
-                    false,
-                );
-            }
-        }
-        let owner = enclosing.map(|item| item.start);
-        for fact in syntax
-            .facts
-            .iter()
-            .filter(|fact| fact.owner == owner && fact.start < range.start)
-            .rev()
-            .take(6)
-        {
-            insert(fact.start, fact.end, fact.kind, false);
-        }
-    }
-    found.into_values().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,4 +177,37 @@ mod tests {
             index.annotations[2].raw
         );
     }
+}
+
+/// Syntax tokens with behavior; statement ranges of plain imports and docstrings
+/// are handled separately, while declaration headers and decorators remain required.
+pub fn behavior_lines(source: &str) -> std::collections::BTreeSet<usize> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .is_err()
+    {
+        return Default::default();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Default::default();
+    };
+    let mut pending = vec![tree.root_node()];
+    let mut lines = std::collections::BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        if matches!(
+            node.kind(),
+            "comment" | "import_statement" | "import_from_statement" | "future_import_statement"
+        ) || (matches!(node.kind(), "string" | "concatenated_string") && docstring(node, source))
+        {
+            continue;
+        }
+        if node.child_count() == 0 && node.end_byte() > node.start_byte() {
+            let span = Span::from(node);
+            lines.extend(span.line..=span.end_line);
+        } else {
+            pending.extend(node.children(&mut node.walk()));
+        }
+    }
+    lines
 }

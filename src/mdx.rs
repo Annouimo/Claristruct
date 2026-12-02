@@ -57,7 +57,7 @@ pub fn available(root: &Path, model: &reader::Model) -> BTreeMap<String, BTreeMa
         let Some(fingerprint) = side(model, name) else {
             continue;
         };
-        let Ok(directory) = cache(root, &fingerprint) else {
+        let Ok(directory) = cache(&root.join(&model.workspace_prefix), &fingerprint) else {
             continue;
         };
         for file in model
@@ -90,7 +90,8 @@ pub fn artifact(root: &Path, model: &reader::Model, name: &str, key: &str) -> Re
         "Document outside current reading scope"
     );
     let fingerprint = side(model, name).context("No snapshot for the requested side")?;
-    let path = cache(root, &fingerprint)?.join(format!("{key}.html"));
+    let path =
+        cache(&root.join(&model.workspace_prefix), &fingerprint)?.join(format!("{key}.html"));
     ensure!(
         project::regular(&path)? && path.metadata()?.len() <= LIMIT,
         "MDX build unavailable for this snapshot"
@@ -98,19 +99,7 @@ pub fn artifact(root: &Path, model: &reader::Model, name: &str, key: &str) -> Re
     Ok(path)
 }
 
-fn materialize(
-    root: &Path,
-    snapshot: Option<&git::Snapshot>,
-    target: &project::Version,
-    dest: &Path,
-) -> Result<()> {
-    let entries = snapshot.map(|snapshot| {
-        snapshot
-            .entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect::<BTreeMap<_, _>>()
-    });
+fn materialize(target: &project::Version, dest: &Path) -> Result<()> {
     let scope = project::scope(target)?;
     for file in target.files.values().filter(|file| {
         file.path != project::RECORD && file.mode.starts_with("100") && scope(&file.path)
@@ -131,23 +120,10 @@ fn materialize(
         );
         let bytes = if let Some(source) = &file.text {
             source.as_bytes().to_vec()
-        } else if let (Some(snapshot), Some(entries)) = (snapshot, &entries) {
-            snapshot
-                .read(
-                    entries
-                        .get(path.as_str())
-                        .context("Missing snapshot entry")?,
-                )
-                .with_context(|| format!("Cannot materialize {path}"))?
+        } else if let Some(bytes) = &file.binary {
+            bytes.clone()
         } else {
-            let source = project::safe_path(root, path)?;
-            ensure!(project::regular(&source)?, "Build input changed: {path}");
-            let bytes = fs::read(source)?;
-            ensure!(
-                project::digest(&bytes) == file.hash,
-                "Build input changed: {path}"
-            );
-            bytes
+            anyhow::bail!("Cannot materialize unavailable build input: {path}");
         };
         let output = dest.join(path);
         fs::create_dir_all(output.parent().unwrap())?;
@@ -175,14 +151,39 @@ pub fn build(
         Some(snapshot) => snapshot.root.clone(),
         None => project::git_root(project_path)?,
     };
-    let target = match &snapshot {
-        Some(_) => project::Version::committed(git::Snapshot::open(
-            &root,
-            &snapshot.as_ref().unwrap().commit,
-        )?)?,
-        None => project::Version::working(&root)?,
+    let prefix = crate::workspace::location(&root, project_path, |path| {
+        snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.entries.iter().any(|entry| entry.path == path))
+    })?;
+    let target = match snapshot {
+        Some(snapshot) => project::Version::committed_in(snapshot, &prefix)?,
+        None => project::Version::working_in(&root, &prefix)?,
     };
-    let project_config = project::config(&target)?;
+    let root = root.join(prefix);
+    let source = crate::knowledge::analyze(&target.files);
+    let scope = project::scope(&target)?;
+    let workspace = crate::workspace::inspect(&target, &source.labels, &|path| !scope(path));
+    ensure!(
+        workspace.schema.is_some(),
+        "A workspace Schema is required to build MDX"
+    );
+    let paths = workspace
+        .objects
+        .values()
+        .flat_map(|object| crate::workspace::values(&object.fields))
+        .filter_map(|(field, item)| {
+            use crate::workspace::{Item, Kind};
+            match item {
+                Item::File { path, .. }
+                    if matches!(field.kind, Kind::Document | Kind::Interactive) =>
+                {
+                    Some(path.as_str())
+                }
+                _ => None,
+            }
+        })
+        .collect::<std::collections::BTreeSet<_>>();
     let scope = project::scope(&target)?;
     let documents = target
         .files
@@ -190,10 +191,7 @@ pub fn build(
         .filter(|file| {
             is_mdx(&file.path)
                 && scope(&file.path)
-                && project_config
-                    .documents
-                    .as_ref()
-                    .is_none_or(|docs| docs.contains(&file.path))
+                && paths.contains(file.path.as_str())
                 && file.text.is_some()
                 && file.mode.starts_with("100")
         })
@@ -269,7 +267,7 @@ pub fn build(
     let temporary = tempfile::tempdir_in(parent)?;
     let workspace = temporary.path().join("snapshot");
     fs::create_dir(&workspace)?;
-    materialize(&root, snapshot.as_ref(), &target, &workspace)?;
+    materialize(&target, &workspace)?;
     if let Some(config) = config {
         ensure!(
             project::regular(&project::safe_path(&workspace, config)?)?,

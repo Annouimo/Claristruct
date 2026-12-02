@@ -1,8 +1,8 @@
 use crate::{
-    knowledge::{self, Diagnostic, Focus, Range},
+    knowledge::{self, Diagnostic, Range},
     project::{self, Version},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +14,9 @@ pub struct Change {
     pub side: &'static str,
     pub line: Option<usize>,
     pub text: String,
-    /// Projected location for displaying deletions near their target context.
     pub target_anchor: Option<usize>,
+    pub category: &'static str,
+    pub objects: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -25,8 +26,9 @@ pub struct Model {
     pub target: Option<String>,
     pub fingerprint: String,
     pub base_fingerprint: Option<String>,
-    pub foci: Vec<Focus>,
-    pub historical_mdx: Vec<Focus>,
+    pub workspace_prefix: String,
+    pub workspace: crate::workspace::Workspace,
+    pub baseline_workspace: Option<crate::workspace::Workspace>,
     pub files: Vec<DisplayFile>,
     pub changes: Vec<Change>,
     pub diagnostics: Vec<Diagnostic>,
@@ -34,26 +36,13 @@ pub struct Model {
     pub labels: BTreeMap<String, Range>,
     pub base_labels: BTreeMap<String, Range>,
     pub base_definitions: BTreeMap<String, Vec<knowledge::Definition>>,
-    pub base_imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    pub imports: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub base_selection: String,
     pub target_selection: String,
     pub base_strategy: &'static str,
     pub refs: Vec<project::Reference>,
     pub renames: Vec<(String, String)>,
     pub source_analysis: BTreeMap<String, BTreeMap<String, crate::analysis::FileAnalysis>>,
-    pub context: BTreeMap<usize, Vec<crate::analysis::ContextFact>>,
-    pub structure: BTreeMap<usize, StructureObservation>,
     pub work_record: Option<serde_json::Value>,
-}
-
-#[derive(Serialize)]
-pub struct StructureObservation {
-    ranges: usize,
-    files: usize,
-    directories: usize,
-    direct_import_candidates: usize,
-    changed_lines: usize,
 }
 
 #[derive(Serialize)]
@@ -65,405 +54,279 @@ pub struct DisplayFile {
     pub excluded: bool,
     pub present_before: bool,
     pub present_after: bool,
+    pub image_before: Option<String>,
+    pub image_after: Option<String>,
 }
 
 pub fn build(
     base: Option<&Version>,
     target: &Version,
     include_record: bool,
-    scope: Option<&str>,
+    _publication: Option<&str>,
 ) -> Result<Model> {
-    let mut diagnostics = Vec::new();
-    let config = project::config(target).unwrap_or_else(|error| {
-        diagnostics.push(knowledge::warning(
-            "error",
-            project::CONFIG,
-            format!("{error:#}"),
-        ));
-        project::Config::default()
-    });
+    use crate::{workspace, workspace::Workspace};
     let empty = Version {
         commit: None,
         files: BTreeMap::new(),
     };
     let old = base.unwrap_or(&empty);
-    let old_matcher = scope_for(old, "baseline", &mut diagnostics);
-    let new_matcher = scope_for(target, "target", &mut diagnostics);
-    let old_scope = |path: &str| old_matcher.as_ref().is_none_or(|included| included(path));
-    let new_scope = |path: &str| new_matcher.as_ref().is_none_or(|included| included(path));
-    let visible = |path: &str| {
-        (include_record || path != project::RECORD)
-            && scope.is_none_or(|prefix| {
-                prefix == "."
-                    || path == prefix
-                    || path
-                        .strip_prefix(prefix)
-                        .is_some_and(|part| part.starts_with('/'))
-            })
+    let old_scope = project::scope(old);
+    let new_scope = project::scope(target);
+    let included = |old_side: bool, path: &str| {
+        let scope = if old_side { &old_scope } else { &new_scope };
+        scope.as_ref().is_ok_and(|scope| scope(path))
     };
-    let mut config = config;
-    if scope.is_some() {
-        config.documents = config
-            .documents
-            .take()
-            .map(|docs| docs.into_iter().filter(|path| visible(path)).collect());
-    }
-    let scoped_files = target
-        .files
-        .iter()
-        .filter(|(path, _)| visible(path))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut knowledge = knowledge::analyze(&scoped_files, &config);
-    let old_files = old
-        .files
-        .iter()
-        .filter(|(path, _)| visible(path))
-        .map(|(path, file)| (path.clone(), file.clone()))
-        .collect();
-    let old_config = project::config(old).unwrap_or_default();
-    let old_knowledge = knowledge::analyze(&old_files, &old_config);
-    knowledge.diagnostics.extend(diagnostics);
+    let scan = |version: &Version, old_side: bool| {
+        let files = version
+            .files
+            .iter()
+            .filter(|(path, _)| included(old_side, path))
+            .map(|(path, file)| (path.clone(), file.clone()))
+            .collect();
+        let symbols = knowledge::analyze(&files);
+        let mut model =
+            workspace::inspect(version, &symbols.labels, &|path| !included(old_side, path));
+        model.diagnostics.extend(symbols.diagnostics);
+        let rules = if old_side { &old_scope } else { &new_scope };
+        if let Err(error) = rules {
+            model.diagnostics.push(knowledge::warning(
+                "error",
+                project::IGNORE,
+                format!("{error:#}"),
+            ));
+        }
+        (model, symbols.definitions, symbols.labels)
+    };
+    let (workspace, definitions, labels) = scan(target, false);
+    let (baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
+        let (ws, defs, labels) = scan(base, true);
+        (Some(ws), defs, labels)
+    } else {
+        (None, Default::default(), Default::default())
+    };
     let paths = old
         .files
         .keys()
         .chain(target.files.keys())
-        .filter(|path| visible(path))
+        .filter(|path| path.as_str() != project::RECORD)
         .collect::<BTreeSet<_>>();
     let mut files = Vec::new();
     let mut changes = Vec::new();
     for path in paths {
         let before = old.files.get(path);
         let after = target.files.get(path);
-        let excluded = !new_scope(path) && (base.is_none() || !old_scope(path));
-        files.push(DisplayFile {
-            path: path.clone(),
-            excluded,
-            present_before: before.is_some(),
-            present_after: after.is_some(),
-            before: before.and_then(|file| file.text.clone()),
-            after: after.and_then(|file| file.text.clone()),
-            identity: format!("{} → {}", identity(before), identity(after)),
-        });
-        // The target applies its own exclusions on first reading. Otherwise take the union.
-        if excluded {
-            continue;
-        }
-        let newly_included = base.is_some() && !old_scope(path) && new_scope(path);
-        if !newly_included
-            && before
-                .zip(after)
-                .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode)
-        {
-            continue;
-        }
-        let old_text = before.map(|file| file.text.as_deref()).unwrap_or(Some(""));
-        let new_text = after.map(|file| file.text.as_deref()).unwrap_or(Some(""));
-        let mut found = false;
-        if let (Some(a), Some(b)) = (old_text, new_text) {
-            let diff = TextDiff::from_lines(a, b);
-            let mut next_target = 1;
-            for item in diff.iter_all_changes() {
-                let target_anchor = item.new_index().map_or(next_target, |i| i + 1);
-                if item.new_index().is_some() {
-                    next_target = target_anchor + 1;
-                }
-                let (side, index) = match item.tag() {
-                    ChangeTag::Equal if newly_included => ("target", item.new_index().unwrap()),
-                    ChangeTag::Equal => continue,
-                    ChangeTag::Insert => ("target", item.new_index().unwrap()),
-                    ChangeTag::Delete => ("base", item.old_index().unwrap()),
-                };
-                let value = item.value();
-                let id = id(path, side, &(index + 1).to_string());
-                changes.push(Change {
-                    id,
-                    path: path.clone(),
-                    side,
-                    line: Some(index + 1),
-                    text: value.trim_end_matches(['\r', '\n']).into(),
-                    target_anchor: Some(target_anchor),
-                });
-                found = true;
-            }
-        }
-        let mode_change = before.zip(after).is_some_and(|(a, b)| a.mode != b.mode);
-        if !found || mode_change {
-            let text = format!("{} → {}", identity(before), identity(after));
-            changes.push(Change {
-                id: id(path, "metadata", &text),
+        let old_visible = before.is_some() && included(true, path);
+        let new_visible = after.is_some() && included(false, path);
+        let excluded = !old_visible && !new_visible;
+        if !excluded {
+            let before = before.filter(|_| old_visible);
+            let after = after.filter(|_| new_visible);
+            files.push(DisplayFile {
                 path: path.clone(),
-                side: "metadata",
-                line: None,
-                text,
-                target_anchor: None,
+                excluded,
+                present_before: before.is_some(),
+                present_after: after.is_some(),
+                before: before.and_then(|file| file.text.clone()),
+                after: after.and_then(|file| file.text.clone()),
+                identity: format!("{} → {}", identity(before), identity(after)),
+                image_before: before.and_then(image),
+                image_after: after.and_then(image),
             });
         }
-    }
-
-    for focus in &mut knowledge.foci {
-        focus.changes = changes
-            .iter()
-            .filter(|item| {
-                let line = if item.side == "base" {
-                    item.target_anchor
-                } else {
-                    item.line
-                };
-                let document = focus.document.as_deref() == Some(&item.path);
-                (document
-                    && item.side == "target"
-                    && line
-                        .zip(focus.document_range)
-                        .is_some_and(|(line, [start, end])| (start..=end).contains(&line)))
-                    || (!document
-                        && line.is_some_and(|line| {
-                            focus.ranges.iter().any(|range| {
-                                range.path == item.path && (range.start..=range.end).contains(&line)
-                            })
-                        }))
-            })
-            .map(|item| item.id.clone())
-            .collect();
-    }
-    let mut historical_mdx = old_knowledge
-        .foci
-        .iter()
-        .filter(|focus| focus.mdx_kind.is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    // Keep changed old Markdown blocks next to their target location. Parsing the
-    // complete old block preserves formulas, links and table structure.
-    let mut deleted = BTreeMap::<usize, Vec<Focus>>::new();
-    for focus in old_knowledge.foci {
-        let (Some(path), Some([start, end])) = (&focus.document, focus.document_range) else {
-            continue;
-        };
-        let removed = changes
-            .iter()
-            .filter(|item| {
-                item.side == "base"
-                    && &item.path == path
-                    && item.line.is_some_and(|line| (start..=end).contains(&line))
-            })
-            .collect::<Vec<_>>();
-        let Some(first) = removed.first() else {
-            continue;
-        };
-        let anchor = first.target_anchor.unwrap_or(1);
-        let insert = knowledge
-            .foci
-            .iter()
-            .position(|next| {
-                next.document.as_ref() == Some(path)
-                    && next.document_range.is_some_and(|[_, end]| anchor <= end)
-            })
-            .or_else(|| {
-                knowledge
-                    .foci
-                    .iter()
-                    .rposition(|next| next.document.as_ref() == Some(path))
-                    .map(|n| n + 1)
-            })
-            .unwrap_or(knowledge.foci.len());
-        let mut old = focus;
-        old.deleted = true;
-        old.changes = removed.iter().map(|item| item.id.clone()).collect();
-        deleted.entry(insert).or_default().push(old);
-    }
-    let mut foci = Vec::new();
-    for (index, focus) in knowledge.foci.drain(..).enumerate() {
-        foci.extend(deleted.remove(&index).into_iter().flatten());
-        foci.push(focus);
-    }
-    foci.extend(deleted.into_values().flatten());
-    let known = foci
-        .iter()
-        .flat_map(|focus| focus.changes.iter().cloned())
-        .collect::<BTreeSet<_>>();
-    let unlinked = changes
-        .iter()
-        .filter(|item| !known.contains(&item.id))
-        .collect::<Vec<_>>();
-    for group in crate::grouping::groups(&unlinked, &knowledge.definitions) {
-        let first = group[0];
-        foci.push(Focus {
-            id: 0,
-            title: first.path.clone(),
-            document: None,
-            markdown: String::new(),
-            ranges: crate::grouping::target_range(&group).into_iter().collect(),
-            changes: group.iter().map(|item| item.id.clone()).collect(),
-            document_range: None,
-            deleted: false,
-            mdx_kind: None,
-        });
-    }
-    for (id, focus) in foci.iter_mut().enumerate() {
-        focus.id = id;
-    }
-    for (index, focus) in historical_mdx.iter_mut().enumerate() {
-        focus.id = foci.len() + index;
-        focus.deleted = true;
-    }
-    knowledge.foci = foci;
-    for focus in knowledge.foci.iter().filter(|focus| !focus.deleted) {
-        if config.design_feedback != Some(false)
-            && !focus.changes.is_empty()
-            && focus.document.as_ref().is_some_and(|path| {
-                old.files
-                    .get(path)
-                    .zip(target.files.get(path))
-                    .is_some_and(|(a, b)| a.hash == b.hash)
-            })
+        if before
+            .zip(after)
+            .is_some_and(|(a, b)| a.hash == b.hash && a.mode == b.mode)
+            && (old_visible == new_visible || !old_visible && !new_visible)
         {
-            knowledge.diagnostics.push(Diagnostic { level:"design",path:focus.document.clone().unwrap(),
-                detail:"Associated implementation changed. Check whether the unchanged document still describes it precisely".into(),focus:Some(focus.id) });
+            continue;
         }
-    }
-    let covered = knowledge
-        .foci
-        .iter()
-        .flat_map(|focus| &focus.changes)
-        .collect::<BTreeSet<_>>();
-    ensure!(
-        covered.len() == changes.len() && changes.iter().all(|item| covered.contains(&item.id)),
-        "Internal change coverage mismatch. Refusing to omit changes"
-    );
-    let work_record = if include_record {
-        target.files.get(project::RECORD).and_then(|file| {
-            let parsed = file
-                .text
-                .as_deref()
-                .context("Work record must be readable UTF-8")
-                .and_then(|text| crate::evidence::parse(text))
-                .and_then(|record| Ok(serde_json::to_value(record)?));
-            match parsed {
-                Ok(record) => Some(record),
-                Err(error) => {
-                    knowledge.diagnostics.push(knowledge::warning(
-                        "error",
-                        project::RECORD,
-                        format!("{error:#}"),
-                    ));
-                    None
+        let mut add = |side, line: Option<usize>, text, target_anchor| {
+            let refs = |model: &Workspace| {
+                let mut location = path.as_str();
+                while let Some(via) = model
+                    .coverage
+                    .get(location)
+                    .and_then(|record| record.via.as_deref())
+                {
+                    location = via;
+                }
+                model
+                    .references
+                    .get(location)
+                    .into_iter()
+                    .flatten()
+                    .filter(|reference| {
+                        location != path
+                            || line.is_none_or(|n| {
+                                reference
+                                    .range
+                                    .as_ref()
+                                    .is_none_or(|range| (range.start..=range.end).contains(&n))
+                            })
+                    })
+                    .map(|reference| reference.object.clone())
+                    .collect::<BTreeSet<_>>()
+            };
+            let mut objects = BTreeSet::new();
+            if side != "target" && old_visible {
+                if let Some(base) = &baseline_workspace {
+                    objects.extend(refs(base));
                 }
             }
-        })
+            if side != "base" && new_visible {
+                objects.extend(refs(&workspace));
+            }
+            if path.rsplit('/').next() == Some(workspace::OBJECT) {
+                let object = path.rsplit_once('/').map_or(".", |(dir, _)| dir);
+                objects.insert(object.to_owned());
+            }
+            let category = if (side == "base" && !old_visible)
+                || (side == "target" && !new_visible)
+                || excluded
+            {
+                "excluded"
+            } else if !objects.is_empty()
+                || matches!(path.as_str(), project::CONFIG | project::IGNORE)
+            {
+                "associated"
+            } else {
+                "unassociated"
+            };
+            let text = if category == "excluded" {
+                "Excluded by workspace scope".into()
+            } else {
+                text
+            };
+            changes.push(Change {
+                id: project::digest(format!("{path}\0{side}\0{line:?}").as_bytes()),
+                path: path.clone(),
+                side,
+                line,
+                text,
+                target_anchor,
+                category,
+                objects: objects.into_iter().collect(),
+            });
+        };
+        if excluded {
+            add("metadata", None, String::new(), None);
+            continue;
+        }
+        let a = before
+            .map_or(Some(""), |file| file.text.as_deref())
+            .filter(|_| old_visible || before.is_none());
+        let b = after
+            .map_or(Some(""), |file| file.text.as_deref())
+            .filter(|_| new_visible || after.is_none());
+        let mut emitted = false;
+        if let (Some(a), Some(b)) = (a, b) {
+            let mut next_target = 1;
+            for change in TextDiff::from_lines(a, b).iter_all_changes() {
+                let anchor = change.new_index().map_or(next_target, |index| index + 1);
+                if change.new_index().is_some() {
+                    next_target = anchor + 1;
+                }
+                let (side, line) = match change.tag() {
+                    ChangeTag::Equal => continue,
+                    ChangeTag::Insert => ("target", change.new_index().unwrap() + 1),
+                    ChangeTag::Delete => ("base", change.old_index().unwrap() + 1),
+                };
+                add(
+                    side,
+                    Some(line),
+                    change.value().trim_end_matches(['\r', '\n']).into(),
+                    Some(anchor),
+                );
+                emitted = true;
+            }
+        }
+        if !emitted || before.zip(after).is_some_and(|(a, b)| a.mode != b.mode) {
+            add(
+                "metadata",
+                None,
+                format!(
+                    "{} → {}",
+                    identity(before.filter(|_| old_visible)),
+                    identity(after.filter(|_| new_visible))
+                ),
+                None,
+            );
+        }
+    }
+    let diagnostics = workspace.diagnostics.clone();
+    let title = workspace
+        .schema
+        .as_ref()
+        .and_then(|schema| schema.title.clone())
+        .unwrap_or_else(|| "Claristruct".into());
+    let work_record = if include_record {
+        target
+            .files
+            .get(project::RECORD)
+            .and_then(|f| f.text.as_deref())
+            .and_then(|text| crate::evidence::parse(text).ok())
+            .and_then(|record| serde_json::to_value(record).ok())
     } else {
         None
     };
-    let target_analysis = crate::analysis::files(scoped_files.values());
-    let context = knowledge
-        .foci
-        .iter()
-        .filter(|focus| !focus.deleted && !focus.ranges.is_empty())
-        .map(|focus| {
-            (
-                focus.id,
-                crate::analysis::context(&focus.ranges, &target_analysis, &knowledge.definitions),
-            )
-        })
-        .collect();
-    let mut structure = BTreeMap::new();
-    for focus in knowledge
-        .foci
-        .iter()
-        .filter(|focus| !focus.deleted && !focus.ranges.is_empty())
-    {
-        let files = focus
-            .ranges
-            .iter()
-            .map(|range| range.path.as_str())
-            .collect::<BTreeSet<_>>();
-        let folders = files
-            .iter()
-            .map(|path| path.rsplit_once('/').map_or("", |(directory, _)| directory))
-            .collect::<BTreeSet<_>>();
-        let direct_imports = files
-            .iter()
-            .filter_map(|path| knowledge.imports.get(*path))
-            .flat_map(|imports| imports.values().flatten())
-            .collect::<BTreeSet<_>>();
-        let observation = StructureObservation {
-            ranges: focus.ranges.len(),
-            files: files.len(),
-            directories: folders.len(),
-            direct_import_candidates: direct_imports.len(),
-            changed_lines: focus.changes.len(),
-        };
-        if config.design_feedback != Some(false)
-            && observation.directories > 1
-            && observation.changed_lines > 0
-            && focus.document.as_ref().is_some_and(|path| {
-                old.files
-                    .get(path)
-                    .zip(target.files.get(path))
-                    .is_none_or(|(a, b)| a.hash != b.hash)
-            })
-        {
-            knowledge.diagnostics.push(Diagnostic {level:"design",path:focus.document.clone().unwrap(),
-                detail:format!("This changed lecture focus spans {} labeled ranges in {} files and {} directories. Confirm that the cross-directory relationship expresses one decision and that its ownership is clear.", observation.ranges,observation.files,observation.directories),
-                focus:Some(focus.id)});
-        }
-        structure.insert(focus.id, observation);
-    }
-    let source_analysis = BTreeMap::from([
-        ("target".into(), target_analysis),
-        (
-            "base".into(),
-            crate::analysis::files(old.files.values().filter(|file| visible(&file.path))),
-        ),
-    ]);
     Ok(Model {
-        title: config.title.unwrap_or_else(|| "Claristruct".into()),
+        title,
         base: old.commit.clone(),
         target: target.commit.clone(),
         fingerprint: target.fingerprint(),
         base_fingerprint: base.map(Version::fingerprint),
-        foci: knowledge.foci,
-        historical_mdx,
+        workspace_prefix: String::new(),
+        workspace,
+        baseline_workspace,
         files,
         changes,
-        diagnostics: knowledge.diagnostics,
-        definitions: knowledge.definitions,
-        labels: knowledge.labels,
-        base_labels: old_knowledge.labels,
-        base_definitions: old_knowledge.definitions,
-        base_imports: old_knowledge.imports,
-        imports: knowledge.imports,
+        diagnostics,
+        definitions,
+        labels,
+        base_definitions,
+        base_labels,
         base_selection: String::new(),
         target_selection: String::new(),
         base_strategy: "",
         refs: vec![],
         renames: vec![],
-        source_analysis,
-        context,
-        structure,
+        source_analysis: ["target", "base"]
+            .into_iter()
+            .map(|side| {
+                let version = if side == "target" { target } else { old };
+                (
+                    side.into(),
+                    crate::analysis::files(
+                        version
+                            .files
+                            .values()
+                            .filter(|f| included(side == "base", &f.path)),
+                    ),
+                )
+            })
+            .collect(),
         work_record,
     })
 }
 
-fn scope_for(
-    version: &Version,
-    side: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<impl Fn(&str) -> bool + use<>> {
-    match project::scope(version) {
-        Ok(rule) => Some(rule),
-        Err(error) => {
-            diagnostics.push(knowledge::warning(
-                "error",
-                project::IGNORE,
-                format!("Invalid {side} ignore rules: {error:#}"),
-            ));
-            None
-        }
+fn image(file: &project::File) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if !file.mode.starts_with("100") {
+        return None;
     }
-}
-
-fn id(path: &str, side: &str, anchor: &str) -> String {
-    project::digest(&serde_json::to_vec(&(path, side, anchor)).unwrap())
+    let mime = match file.path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpeg" | "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return None,
+    };
+    let bytes = file
+        .binary
+        .as_deref()
+        .or_else(|| file.text.as_deref().map(str::as_bytes))?;
+    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
 fn identity(file: Option<&project::File>) -> String {
@@ -522,6 +385,16 @@ pub fn text_diff(model: &Model, path: Option<&str>) -> String {
 }
 
 pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Result<String> {
+    if model.changes.iter().any(|change| {
+        change.category == "excluded"
+            || model.files.iter().any(|file| {
+                file.path == change.path
+                    && (file.present_before != file.present_after)
+                    && change.side == "metadata"
+            })
+    }) {
+        return Ok(text_diff(model, path));
+    }
     if let (Some(base), Some(target)) = (&model.base, &model.target) {
         let rename = path.and_then(|path| {
             model
@@ -554,7 +427,11 @@ pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Re
                 target.as_str(),
                 "--",
             ];
-            args.extend(paths);
+            let paths = paths
+                .into_iter()
+                .map(|path| crate::workspace::joined(&model.workspace_prefix, path))
+                .collect::<Vec<_>>();
+            args.extend(paths.iter().map(String::as_str));
             let patch = crate::git::git(root, &args)?;
             if !patch.is_empty() {
                 return Ok(String::from_utf8_lossy(&patch).into());

@@ -3,27 +3,32 @@ import { highlight } from './highlight'
 import { katex } from '@mdit/plugin-katex'
 
 export type Range = { path: string; start: number; end: number }
-export type Focus = { id: number; title: string; document: string | null; markdown: string; ranges: Range[]; changes: string[]; document_range: [number, number] | null; deleted: boolean; mdx_kind?: string | null }
-export type Change = { id: string; path: string; side: 'target' | 'base' | 'metadata'; line: number | null; text: string; target_anchor: number | null }
-export type Definition = Range & { name: string; signature: string; comment: string | null }
-export type File = { path: string; before: string | null; after: string | null; identity: string; excluded: boolean; present_before: boolean; present_after: boolean }
-export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; path: string; detail: string; focus: number | null }
-export type Annotation = { raw: string; plain: string; kind: 'docstring' | 'comment' | 'label' | 'directive'; span: { line: number; end_line: number }; owner_line: number | null }
-type Side = 'base' | 'target'
-type WorkCheck = { fingerprint: string; tool_version?: string }
-type WorkRecord = {
-  base: string | null; check?: WorkCheck;
-  self_check?: WorkCheck & { responses: Record<string, { response: string; handoff: boolean }> }
+export type Kind = 'title' | 'text' | 'interface' | 'document' | 'interactive' | 'code' | 'resource' | 'reference' | 'import' | 'next' | 'record'
+export type Field = { name: string; label: string; kind: Kind; display: boolean; items: Item[] }
+export type Item = { type: 'text'; text: string } | { type: 'object'; path: string } |
+  { type: 'external'; id: string } | { type: 'file'; path: string; range: Range | null } |
+  { type: 'record'; fields: Field[] }
+export type Knowledge = { path: string; parent: string | null; title: string; interface: string | null; fields: Field[] }
+export type External = { title: string; scope: string; source: string | null }
+export type Workspace = {
+  schema: { title: string | null; fields: unknown[]; external: Record<string, External> } | null
+  objects: Record<string, Knowledge>; order: string[]; order_valid: boolean
+  references: Record<string, { object: string; field: string; range: Range | null }[]>
+  coverage: Record<string, { owner: string | null; category: string; via: string | null }>
+  dependencies: { source: string; line: number; import: string; target: string | null; owner: string | null; status: string }[]
+  diagnostics: Diagnostic[]
 }
+export type Change = { id: string; path: string; side: 'target' | 'base' | 'metadata'; line: number | null; text: string; target_anchor: number | null; category: 'associated' | 'unassociated' | 'excluded'; objects: string[] }
+export type Definition = Range & { name: string; signature: string; comment: string | null }
+export type File = { path: string; before: string | null; after: string | null; identity: string; excluded: boolean; present_before: boolean; present_after: boolean; image_before: string | null; image_after: string | null }
+export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; path: string; detail: string; focus: number | null }
+export type Side = 'base' | 'target'
 export type View = { token: string; static_site: boolean; changed: boolean; repository: string; tool_version: string; mdx?: Record<string, Partial<Record<Side, string>>>; model: {
-  title: string; base: string | null; target: string | null; fingerprint: string; base_fingerprint?: string | null; foci: Focus[]; historical_mdx?: Focus[]; files: File[];
+  title: string; base: string | null; target: string | null; fingerprint: string; base_fingerprint: string | null; files: File[];
+  workspace_prefix: string; workspace: Workspace; baseline_workspace: Workspace | null;
   changes: Change[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
-  labels: Record<string, Range>; base_labels: Record<string, Range>;
-  base_definitions: Record<string, Definition[]>; base_imports: Record<string, Record<string, string[]>>; imports: Record<string, Record<string, string[]>>;
-  source_analysis: Record<Side, Record<string, { annotations: Annotation[]; complete: boolean }>>;
-  context: Record<number, { range: Range; required: boolean; kind: string }[]>;
+  labels: Record<string, Range>; base_labels: Record<string, Range>; base_definitions: Record<string, Definition[]>;
   base_selection: string; target_selection: string; base_strategy: string;
-  work_record?: WorkRecord;
   refs: { id: string; subject: string; names: string }[]; renames: [string, string][];
 } }
 
@@ -47,7 +52,12 @@ export const diff = async (view: View, path: string | null) => {
   return path === null ? Object.values(all).join('') : all[path] ?? ''
 }
 const md = new MarkdownIt({ html: false, highlight }).use(katex, { output: 'mathml', trust: false, throwOnError: false, maxExpand: 100, maxSize: 20 })
-md.renderer.rules.image = (tokens, index) => '<span>[' + md.utils.escapeHtml(tokens[index].content) + ']</span>'
+md.renderer.rules.image = (tokens, index, _options, env) => {
+  const token = tokens[index]
+  const image = (env.image as ((source: string) => string | undefined) | undefined)?.(token.attrGet('src') ?? '')
+  const description = md.utils.escapeHtml(token.content)
+  return image ? '<img src="' + md.utils.escapeHtml(image) + '" alt="' + description + '">' : '<span>[' + description + ']</span>'
+}
 md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   const token = tokens[index]
   const url = token.attrGet('href') ?? ''
@@ -60,7 +70,7 @@ md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   }
   return self.renderToken(tokens, index, options)
 }
-export const render = (markdown: string) => md.render(markdown)
+export const render = (markdown: string, image?: (src: string) => string | undefined) => md.render(markdown, { image })
 
 export function changedSpan(text: string, other: string): [number, number] {
   const a = [...text], b = [...other]

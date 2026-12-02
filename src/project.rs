@@ -4,7 +4,7 @@ pub fn schema_one() -> u32 {
 use crate::git::{self, Snapshot};
 use anyhow::{Context, Result, bail, ensure};
 use ignore::gitignore::GitignoreBuilder;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -30,6 +30,8 @@ pub struct File {
     pub hash: String,
     pub size: Option<usize>,
     pub text: Option<String>,
+    #[serde(skip)]
+    pub binary: Option<Vec<u8>>,
 }
 
 impl File {
@@ -41,15 +43,21 @@ impl File {
         hash: Option<String>,
     ) -> Self {
         let hash = hash.unwrap_or_else(|| digest(bytes.as_deref().unwrap_or_default()));
-        let text = bytes
-            .filter(|data| !data.contains(&0))
-            .and_then(|data| String::from_utf8(data).ok());
+        let (text, binary) = match bytes {
+            Some(bytes) if bytes.contains(&0) => (None, Some(bytes)),
+            Some(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => (Some(text), None),
+                Err(error) => (None, Some(error.into_bytes())),
+            },
+            None => (None, None),
+        };
         Self {
             path,
             mode,
             hash,
             size,
             text,
+            binary,
         }
     }
 }
@@ -61,8 +69,15 @@ pub struct Version {
 
 impl Version {
     pub fn committed(snapshot: Snapshot) -> Result<Self> {
+        Self::committed_in(snapshot, "")
+    }
+
+    pub fn committed_in(snapshot: Snapshot, prefix: &str) -> Result<Self> {
         let mut files = BTreeMap::new();
         for entry in snapshot.entries.iter().filter(|e| e.kind != "directory") {
+            let Some(path) = crate::workspace::relative(&entry.path, prefix) else {
+                continue;
+            };
             ensure!(
                 entry.valid_path,
                 "Repository contains a non-UTF-8 path. Refusing an incomplete comparison"
@@ -80,14 +95,8 @@ impl Version {
             };
             let hash = bytes.is_none().then(|| entry.oid.clone());
             files.insert(
-                entry.path.clone(),
-                File::new(
-                    entry.path.clone(),
-                    entry.mode.clone(),
-                    entry.size,
-                    bytes,
-                    hash,
-                ),
+                path.clone(),
+                File::new(path, entry.mode.clone(), entry.size, bytes, hash),
             );
         }
         Ok(Self {
@@ -96,7 +105,7 @@ impl Version {
         })
     }
 
-    pub fn working(root: &Path) -> Result<Self> {
+    pub fn working_in(root: &Path, prefix: &str) -> Result<Self> {
         let paths = git::git(
             root,
             &[
@@ -110,6 +119,9 @@ impl Version {
         let mut files = BTreeMap::new();
         for raw in paths.split(|b| *b == 0).filter(|path| !path.is_empty()) {
             let path = std::str::from_utf8(raw).context("Working tree path is not UTF-8")?;
+            let Some(local) = crate::workspace::relative(path, prefix) else {
+                continue;
+            };
             let full = safe_path(root, path)?;
             let info = match fs::symlink_metadata(&full) {
                 Ok(info) => info,
@@ -132,14 +144,8 @@ impl Version {
                 bail!("Unsupported worktree entry {path}; use the committed snapshot for gitlinks");
             };
             files.insert(
-                path.to_owned(),
-                File::new(
-                    path.to_owned(),
-                    mode.into(),
-                    Some(bytes.len()),
-                    Some(bytes),
-                    None,
-                ),
+                local.clone(),
+                File::new(local, mode.into(), Some(bytes.len()), Some(bytes), None),
             );
         }
         Ok(Self {
@@ -286,30 +292,6 @@ pub fn is_commit_id(commit: &str) -> bool {
     [40, 64].contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    pub title: Option<String>,
-    pub documents: Option<Vec<String>>,
-    pub design_feedback: Option<bool>,
-}
-
-pub fn config(version: &Version) -> Result<Config> {
-    let Some(file) = version.files.get(CONFIG) else {
-        return Ok(Config::default());
-    };
-    ensure!(
-        file.mode.starts_with("100"),
-        "claristruct.toml must be a regular file"
-    );
-    toml::from_str(
-        file.text
-            .as_deref()
-            .context("claristruct.toml must be UTF-8")?,
-    )
-    .context("Invalid claristruct.toml")
-}
-
 pub fn scope(version: &Version) -> Result<impl Fn(&str) -> bool + use<>> {
     let mut builder = GitignoreBuilder::new("");
     if let Some(file) = version.files.get(IGNORE) {
@@ -328,9 +310,6 @@ pub fn scope(version: &Version) -> Result<impl Fn(&str) -> bool + use<>> {
     }
     let matcher = builder.build()?;
     Ok(move |path: &str| {
-        if matches!(path, CONFIG | IGNORE | RECORD) {
-            return true;
-        }
         path.match_indices('/')
             .map(|(i, _)| (&path[..i], true))
             .chain([(path, false)])
