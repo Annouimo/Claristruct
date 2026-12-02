@@ -10,14 +10,14 @@
     cargo test --locked --release
     cargo build --locked --release --features embedded-ui
 
-Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 UI 的普通 Markdown 工作区只需要 Git 2.45+ 和浏览器。以下命令可直接操作本仓库自带的工作区；开发时默认比较 main 的 merge-base 与工作区有效内容。
+Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 UI 的普通 Markdown 工作区只需要 Git 2.34+ 和浏览器。以下命令可直接操作本仓库自带的工作区；开发时默认比较 main 的 merge-base 与 HEAD 提交。
 
     BIN="$PWD/target/release/claristruct"
     "$BIN" check --project examples/workspaces/python --base empty
     "$BIN" read --project examples/workspaces/python --object layers/drift --json
     "$BIN" serve --project examples/workspaces/principles --base empty
 
-工具向上定位 Git 根，从指定目录向上找最近的 claristruct.toml。历史快照使用同一工作区位置并独立检查 Schema。通过 --base empty 比较空树，传 Git 引用可比较任意两个提交，--target worktree 读取 Git 跟踪文件和未忽略的新文件的磁盘有效内容。读、查和渲染默认不执行工程代码。check 的错误返回 1，单独的分析未知返回 2。可建立可信模型时，serve 和 build 继续提供诊断及可读内容。
+工具向上定位 Git 根，从目标提交树中查找指定目录最近的 claristruct.toml。历史快照使用同一工作区位置并独立检查 Schema。通过 --base empty 比较空树，传 Git 引用可比较任意两个提交。目标默认 HEAD，暂存和未提交的内容不会进入快照。读、查和渲染默认不执行工程代码。check 的错误返回 1，单独的分析未知返回 2。可建立可信模型时，serve 和 build 继续提供诊断及可读内容。
 
 ## 源码和版本边界
 
@@ -54,4 +54,16 @@ Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 
 - 两个内置样例与完整原则夹具的 check 均返回 0。原则夹具固定于 Annouimo/knowledge 的 e05f3a9a4093ee245d0cf2aca881f74387ccd2ad，保留主题原文，以新描述建立归属与顺序。它不代表上游正式迁移，也未验证两个真实项目正式采用同一套原则的后续流程。
 - PIC 原始基准 c4ff41a08a996b140e131190b313508b04611a46，目标 706ed1b2d616d074146ad3e925bb39bdb7388a3b。独立添加描述形成两个非祖先验收快照，Python 实现与测试字节未改。原生 pytest 11 项通过。目标检查无结构或行为覆盖错误，因 DESIGN.md、README.md 各有一个指向所选工作区外的原始链接返回分析不完整。工作区边界内仍可阅读和构建。
 - Linux x64 实测 15 项 Rust、5 项 Chromium 测试，Svelte 零错误零警告，生产构建、内嵌 UI 与安装／卸载保护通过。实际走通目录翻页、依赖和反向关联、局部 Diff、旧协议历史回退、亮暗和窄屏、授权交互弹窗、静态子路径与快照对等。无 Node 的 PATH 下读取结构正常。未授权交互构建会被拒绝。
-- macOS ARM64 已交叉编译并检查 Mach-O。macOS 与 Windows 原生运行、其他浏览器和完整的真实仓库迁移未验收。Python 命名空间包、复杂重导出及动态依赖没有完整解析。静态导出目前固定在显式选定的完整工作区，目标须为提交。
+- macOS ARM64 已交叉编译并检查 Mach-O。macOS 与 Windows 原生运行、其他浏览器和完整的真实仓库迁移未验收。Python 命名空间包、复杂重导出及动态依赖没有完整解析。静态导出目前固定在显式选定的完整工作区，目标来自提交树。
+
+### 提交快照与 Git 兼容性（v0.2.0-alpha.2）
+
+在 Linux x86_64 上实测 Git 2.34.1（Ubuntu 22.04 包）、2.39.5（Debian 12 包）、2.43.0（Ubuntu 24.04 包）和 2.56.1。每个版本均通过 16 项 Rust 测试和以下 CLI 回归。Svelte 类型检查、生产构建及 5 项 Chromium 工作区测试通过。另在 Chromium 中打开本次实际 PIC 构建的 HTTP 子路径，核对了静态阅读界面和两侧提交 SHA。
+
+    cargo test --locked --release --features embedded-ui
+    cargo build --locked --release --features embedded-ui
+    python3 scripts/test-committed-snapshots.py target/release/claristruct
+
+CLI 回归覆盖修改、暂存、删除、未跟踪文件、在磁盘删除后仍可读取历史工作区、静态数据逐字节对等、两提交比较、完整克隆和浅克隆。读取 Git 子进程禁用全部传输协议。四个版本均通过含缺失 promisor blob 的部分克隆测试，读取报错且 SSH 探针未执行。浅克隆具备所需对象时可以读取，缺少比较历史时自行补齐历史或显式选定已有基准。
+
+PIC 的 `dev/1d-pic-knowledge-migration` 以 `48028c9241c02371a38aebd5aae64f8224748d2b` 为目标、`e20aa4fa6f45714a4a32067c11965f1a5ed09275` 为基准。在真实 Git 2.43.0 下，已发布的 alpha.1 复现了 `unknown option: --no-lazy-fetch`。alpha.2 完成了读取和静态构建，输出元数据匹配两侧 SHA。PIC 的 `check` 返回 1，包含 17 项错误和 10 项未知诊断，例如部分实验源文件缺少覆盖，部分原始链接指向工作区外。PIC 未修改。后续在 PIC 的 `preview.toml` 将 `[tool].version` 更新为 `0.2.0-alpha.2` 即可触发正常的构建验收，并在日志打印 `git --version` 以确认 Cloudflare 实际版本。

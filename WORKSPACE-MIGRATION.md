@@ -7,3 +7,5 @@
 3. 为可复用结论编写独立接口。内部 import 指向对象目录。以 external:<id> 引用工作区声明，记录采用范围。按同层叙述顺序填写 next，末对象省略。
 4. 以显式 code 引用关联实现和测试，可用文件、#symbol:Class.method 或 #label:name。用 record 保留设计、实现和证据的对应关系。没有知识用途的工作区文件可明确列入根级 .claristructignore。发布另行检查可分享范围。
 5. 运行 claristruct check --project PATH 查看错误与分析未知。可用 serve 阅读部分可得内容。以 read --object PATH --json 获取对象及直接接口依赖。历史提交缺少 Schema 时使用差异索引和原始 Git Diff。
+
+提交工作区描述与内容后再运行 read、check、serve、mdx 或 build。默认读取 HEAD；历史比较可指定 --base 和 --target。

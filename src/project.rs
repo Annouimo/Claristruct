@@ -2,7 +2,7 @@ pub fn schema_one() -> u32 {
     1
 }
 use crate::git::{self, Snapshot};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ignore::gitignore::GitignoreBuilder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -105,55 +105,6 @@ impl Version {
         })
     }
 
-    pub fn working_in(root: &Path, prefix: &str) -> Result<Self> {
-        let paths = git::git(
-            root,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-        )?;
-        let mut files = BTreeMap::new();
-        for raw in paths.split(|b| *b == 0).filter(|path| !path.is_empty()) {
-            let path = std::str::from_utf8(raw).context("Working tree path is not UTF-8")?;
-            let Some(local) = crate::workspace::relative(path, prefix) else {
-                continue;
-            };
-            let full = safe_path(root, path)?;
-            let info = match fs::symlink_metadata(&full) {
-                Ok(info) => info,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let (mode, bytes) = if info.file_type().is_symlink() {
-                let target = fs::read_link(&full)?;
-                let encoded = target.to_str().context("Symlink target is not UTF-8")?;
-                ("120000", encoded.as_bytes().to_vec())
-            } else if info.is_file() {
-                let mode = file_mode(&info);
-                // Large working files are rejected rather than silently omitted.
-                ensure!(
-                    info.len() <= git::MAX_BLOB as u64,
-                    "Working file exceeds the 2 MiB snapshot limit: {path}"
-                );
-                (mode, fs::read(full)?)
-            } else {
-                bail!("Unsupported worktree entry {path}; use the committed snapshot for gitlinks");
-            };
-            files.insert(
-                local.clone(),
-                File::new(local, mode.into(), Some(bytes.len()), Some(bytes), None),
-            );
-        }
-        Ok(Self {
-            commit: None,
-            files,
-        })
-    }
-
     pub fn fingerprint(&self) -> String {
         let mut digest = Sha256::new();
         for file in self.files.values().filter(|file| file.path != RECORD) {
@@ -165,20 +116,6 @@ impl Version {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
-}
-
-#[cfg(unix)]
-fn file_mode(info: &fs::Metadata) -> &'static str {
-    use std::os::unix::fs::PermissionsExt;
-    if info.permissions().mode() & 0o100 == 0 {
-        "100644"
-    } else {
-        "100755"
-    }
-}
-#[cfg(not(unix))]
-fn file_mode(_: &fs::Metadata) -> &'static str {
-    "100644"
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -253,7 +190,14 @@ pub fn git_dir(root: &Path) -> Result<PathBuf> {
 pub fn baseline(root: &Path, target: &str) -> Result<Option<String>> {
     for reference in ["refs/heads/main", "refs/remotes/origin/main"] {
         if git::git(root, &["show-ref", "--verify", "--quiet", reference]).is_ok() {
-            return Ok(git::git(root, &["merge-base", reference, target])
+            let shallow = git::git(root, &["rev-parse", "--is-shallow-repository"])? == b"true\n";
+            let merged = git::git(root, &["merge-base", reference, target]);
+            if shallow && merged.is_err() {
+                anyhow::bail!(
+                    "Cannot resolve the comparison base in this shallow clone. Fetch the required history separately or explicitly set --base to a local commit or empty"
+                );
+            }
+            return Ok(merged
                 .ok()
                 .map(|out| String::from_utf8_lossy(&out).trim().to_owned()));
         }

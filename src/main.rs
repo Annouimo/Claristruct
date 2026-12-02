@@ -46,10 +46,8 @@ struct Input {
     project: PathBuf,
     #[arg(long)]
     base: Option<String>,
-    #[arg(long, conflicts_with = "worktree")]
-    target: Option<String>,
     #[arg(long)]
-    worktree: bool,
+    target: Option<String>,
 }
 #[derive(Subcommand)]
 enum Command {
@@ -173,7 +171,7 @@ enum Command {
     Mdx {
         #[arg(long, default_value = ".")]
         project: PathBuf,
-        #[arg(long, default_value = "worktree")]
+        #[arg(long, default_value = "HEAD")]
         target: String,
         #[arg(long)]
         builder: PathBuf,
@@ -208,52 +206,26 @@ fn load_with_record(
     publishing: Option<&str>,
     include_record: bool,
 ) -> Result<(PathBuf, Model)> {
-    let target_ref = input
-        .target
-        .as_deref()
-        .unwrap_or(if input.worktree || publishing.is_none() {
-            "worktree"
-        } else {
-            "HEAD"
-        });
-    ensure!(
-        publishing.is_none() || target_ref != "worktree",
-        "Static build requires a committed target"
-    );
-    let committed = (target_ref != "worktree")
-        .then(|| git::Snapshot::open(&input.project, target_ref))
-        .transpose()?;
-    let root = match &committed {
-        Some(snapshot) => snapshot.root.clone(),
-        None => project::git_root(&input.project)?,
-    };
+    let target_ref = input.target.as_deref().unwrap_or("HEAD");
+    let committed = git::Snapshot::target(&input.project, target_ref)?;
+    let root = committed.root.clone();
     let (baseline, base_strategy) = match input.base.as_deref() {
         Some("empty") => (None, "explicit-empty"),
         Some(reference) => (Some(reference.to_owned()), "explicit"),
         None if publishing.is_some() => (None, "publication-empty"),
-        None => {
-            let tip = committed
-                .as_ref()
-                .map_or("HEAD", |snapshot| snapshot.commit.as_str());
-            match project::baseline(&root, tip)? {
-                Some(commit) => (Some(commit), "main-merge-base"),
-                None => (None, "no-main-merge-base"),
-            }
-        }
+        None => match project::baseline(&root, &committed.commit)? {
+            Some(commit) => (Some(commit), "main-merge-base"),
+            None => (None, "no-main-merge-base"),
+        },
     };
     ensure!(
         publishing.is_none_or(|scope| scope == "."),
         "Select a workspace with --project; a static bundle requires --scope ."
     );
     let prefix = workspace::location(&root, &input.project, |path| {
-        committed
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.entries.iter().any(|entry| entry.path == path))
+        committed.entries.iter().any(|entry| entry.path == path)
     })?;
-    let target = match committed {
-        Some(snapshot) => Version::committed_in(snapshot, &prefix)?,
-        None => Version::working_in(&root, &prefix)?,
-    };
+    let target = Version::committed_in(committed, &prefix)?;
     let baseline = baseline
         .map(|reference| {
             git::Snapshot::open(&root, &reference)
@@ -429,8 +401,7 @@ async fn reader_action(
                 );
                 let mut input = app.input.clone();
                 input.base = (base != "auto").then_some(base);
-                input.worktree = target == "worktree";
-                input.target = (!input.worktree).then_some(target);
+                input.target = Some(target);
                 *app = App::open(input)?;
             }
             Action::Diff { path } => {
@@ -525,10 +496,6 @@ fn build(
     assets: Option<PathBuf>,
     include_mdx: bool,
 ) -> Result<()> {
-    ensure!(
-        !input.worktree,
-        "Static publication requires a committed target"
-    );
     let (root, model) = load(&input, Some(scope))?;
     let parent = output
         .parent()
@@ -606,7 +573,17 @@ fn build(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let command = Cli::parse().command.unwrap_or(Command::Launcher {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.kind() == clap::error::ErrorKind::UnknownArgument
+            && error
+                .get(clap::error::ContextKind::InvalidArg)
+                .is_some_and(|arg| arg.to_string() == "--worktree")
+        {
+            eprintln!("{}", git::COMMIT_ONLY);
+        }
+        error.exit()
+    });
+    let command = cli.command.unwrap_or(Command::Launcher {
         port: None,
         no_browser: false,
         assets: None,
@@ -732,7 +709,7 @@ async fn main() -> Result<()> {
             include_mdx,
         } => build(input, &output, &scope, assets, include_mdx),
         Command::Read {
-            mut input,
+            input,
             document,
             object,
             label,
@@ -741,7 +718,6 @@ async fn main() -> Result<()> {
             record,
             no_record: _,
         } => {
-            input.worktree |= input.target.is_none();
             let (root, model) = load(&input, None)?;
             let result = if let Some(path) = object.as_ref() {
                 let path = path.strip_prefix('/').unwrap_or(path);
@@ -835,7 +811,7 @@ async fn main() -> Result<()> {
                     "# {}\n\nBaseline: {}\n\nTarget: {}",
                     model.title,
                     model.base.as_deref().unwrap_or("empty tree"),
-                    model.target.as_deref().unwrap_or("worktree")
+                    model.target.as_deref().unwrap_or("unknown commit")
                 );
                 for name in result["objects"]
                     .as_array()
@@ -862,12 +838,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Check {
-            mut input,
+            input,
             json,
             record,
             no_record: _,
         } => {
-            input.worktree |= input.target.is_none();
             let (root, model) = load(&input, None)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&model.diagnostics)?);
@@ -892,12 +867,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::SelfCheck {
-            mut input,
+            input,
             submit,
             record,
             no_record,
         } => {
-            input.worktree |= input.target.is_none();
             let (root, model) = load_with_record(&input, None, false)?;
             if submit {
                 ensure!(!no_record, "--submit requires recording");

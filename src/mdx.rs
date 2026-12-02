@@ -144,22 +144,12 @@ pub fn build(
         authorized,
         "MDX build executes project code with your local permissions. Inspect the project and use --allow-build to authorize the printed Node/Astro build command"
     );
-    let snapshot = (reference != "worktree")
-        .then(|| git::Snapshot::open(project_path, reference))
-        .transpose()?;
-    let root = match &snapshot {
-        Some(snapshot) => snapshot.root.clone(),
-        None => project::git_root(project_path)?,
-    };
+    let snapshot = git::Snapshot::target(project_path, reference)?;
+    let root = snapshot.root.clone();
     let prefix = crate::workspace::location(&root, project_path, |path| {
-        snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.entries.iter().any(|entry| entry.path == path))
+        snapshot.entries.iter().any(|entry| entry.path == path)
     })?;
-    let target = match snapshot {
-        Some(snapshot) => project::Version::committed_in(snapshot, &prefix)?,
-        None => project::Version::working_in(&root, &prefix)?,
-    };
+    let target = project::Version::committed_in(snapshot, &prefix)?;
     let root = root.join(prefix);
     let source = crate::knowledge::analyze(&target.files);
     let scope = project::scope(&target)?;

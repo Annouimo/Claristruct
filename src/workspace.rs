@@ -142,14 +142,9 @@ pub fn relative(path: &str, prefix: &str) -> Option<String> {
 }
 
 pub fn location(root: &Path, input: &Path, contains: impl Fn(&str) -> bool) -> Result<String> {
-    let input = input.canonicalize()?;
-    let directory = if input.is_file() {
-        input.parent().context("Workspace directory unavailable")?
-    } else {
-        &input
-    };
+    let (_, directory) = crate::git::project_location(input)?;
     let relative = directory
-        .strip_prefix(root)
+        .strip_prefix(root.canonicalize()?)
         .context("Workspace is outside the Git root")?;
     let mut candidates = relative.ancestors().map(|path| {
         path.to_string_lossy()
@@ -158,7 +153,7 @@ pub fn location(root: &Path, input: &Path, contains: impl Fn(&str) -> bool) -> R
     let requested = candidates.next().unwrap_or_default();
     for prefix in std::iter::once(requested.clone()).chain(candidates) {
         let path = joined(&prefix, project::CONFIG);
-        if contains(&path) || project::regular(&root.join(&path)).unwrap_or(false) {
+        if contains(&path) {
             return Ok(prefix);
         }
     }

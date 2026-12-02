@@ -9,7 +9,7 @@
   let side = $state<Side>('target')
   let selected = $state('')
   let base = $state('auto')
-  let target = $state('worktree')
+  let target = $state('HEAD')
   let pending = $state(false)
   let error = $state('')
   let article = $state<HTMLElement>()
@@ -162,7 +162,7 @@
         <label>基准 <input aria-label="基准版本" list="versions" bind:value={base} required /></label>
         <label>目标 <input aria-label="目标版本" list="versions" bind:value={target} required /></label>
         <button class="accent" disabled={pending}>比较</button>
-        <datalist id="versions"><option value="HEAD"></option><option value="auto"></option><option value="empty"></option><option value="worktree"></option>
+        <datalist id="versions"><option value="HEAD"></option><option value="auto"></option><option value="empty"></option>
           {#each model.refs as ref}<option value={ref.id}>{ref.names || ref.subject}</option>{/each}
         </datalist>
       </form>
@@ -170,7 +170,7 @@
   </header>
   <div class="reading-tools">
     <span class="versions" title={`${model.base ?? 'empty'} → ${model.target ?? model.fingerprint}`}>
-      {#if view.static_site}静态快照 {/if}<code>{model.base?.slice(0, 8) ?? '空基准'}</code> → <code>{model.target?.slice(0, 8) ?? '工作区 ' + model.fingerprint.slice(0, 8)}</code>
+      {#if view.static_site}静态快照 {/if}<code>{model.base?.slice(0, 8) ?? '空基准'}</code> → <code>{model.target?.slice(0, 8) ?? '未知提交'}</code>
     </span>
     <span class="bar-spacer"></span>
     <button aria-pressed={side === 'target'} onclick={() => choose(selected, 'target')}>目标知识</button>
@@ -181,7 +181,7 @@
     {#if !view.static_site}<button onclick={() => update('inspect')} disabled={pending}>检查快照</button><button onclick={() => update('refresh')} disabled={pending}>刷新</button>{/if}
   </div>
   {#if error}<p class="message error" role="alert">{error}</p>{/if}
-  {#if view.changed}<p class="message" role="status">工作区已变化，当前仍显示固定快照。<button onclick={() => update('refresh')}>刷新快照</button></p>{/if}
+  {#if view.changed}<p class="message" role="status">Git 引用已变化，当前仍显示原提交快照。<button onclick={() => update('refresh')}>刷新快照</button></p>{/if}
   <main class="knowledge-workspace">
     <nav class="knowledge-directory" aria-label="知识目录">
       <h2>知识目录</h2>

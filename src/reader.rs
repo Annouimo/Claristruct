@@ -415,7 +415,7 @@ pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Re
             return Ok(String::new());
         }
         // Stay below platform argument limits. Exact snapshot diffs still cover
-        // larger sets and the worktree/empty-base cases without consulting live files.
+        // larger sets and the empty-base comparisons without consulting live files.
         if paths.iter().map(|path| path.len() + 3).sum::<usize>() < 20_000 {
             let mut args = vec![
                 "diff",

@@ -120,7 +120,6 @@ async fn action(
                     project: root.clone(),
                     base: None,
                     target: None,
-                    worktree: true,
                 })?;
                 let warning = setup::remember(&root, true).err().map(|e| e.to_string());
                 *app.reader

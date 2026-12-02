@@ -134,13 +134,21 @@ pub fn doctor(root: Option<&Path>, assets: Option<PathBuf>) -> Vec<Check> {
         "",
     );
     let git = Command::new("git")
-        .args(["--no-lazy-fetch", "--version"])
+        .arg("--version")
         .output()
         .ok()
         .filter(|res| res.status.success())
         .map(|res| String::from_utf8_lossy(&res.stdout).trim().to_owned())
         .filter(|out| {
-            out.starts_with("git version ")
+            out.strip_prefix("git version ")
+                .and_then(|version| {
+                    let mut parts = version.split('.');
+                    Some((
+                        parts.next()?.parse::<u64>().ok()?,
+                        parts.next()?.parse::<u64>().ok()?,
+                    ))
+                })
+                .is_some_and(|version| version >= (2, 34))
                 && out.len() <= 80
                 && out
                     .bytes()
@@ -150,7 +158,7 @@ pub fn doctor(root: Option<&Path>, assets: Option<PathBuf>) -> Vec<Check> {
         "git",
         if git.is_some() { "info" } else { "error" },
         git.unwrap_or_else(|| "Compatible Git unavailable".into()),
-        "Install Git 2.45 or newer and add it to PATH",
+        "Install Git 2.34 or newer and add it to PATH",
     );
     let ui = Frontend::open(assets).is_ok();
     add(

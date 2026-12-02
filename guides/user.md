@@ -7,3 +7,5 @@
 - 使用 claristruct check --project PATH 查结构、引用、文件覆盖、Python 行为与依赖。分析未知时返回 2。
 - 只有显式执行 mdx --allow-build 才会调用已安装的 Node/Astro 工具。构建进程使用本机权限，仅用于可信工程。
 - 使用 build --scope . 导出选定工作区。审查并明确许可后可加 --include-mdx 携带预构建互动内容。
+
+所有知识命令默认读取 HEAD。先提交修改，再刷新或指定目标提交。需要 Git 2.34 或更新版本。
