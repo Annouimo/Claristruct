@@ -66,4 +66,8 @@ Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 
 
 CLI 回归覆盖修改、暂存、删除、未跟踪文件、在磁盘删除后仍可读取历史工作区、静态数据逐字节对等、两提交比较、完整克隆和浅克隆。读取 Git 子进程禁用全部传输协议。四个版本均通过含缺失 promisor blob 的部分克隆测试，读取报错且 SSH 探针未执行。浅克隆具备所需对象时可以读取，缺少比较历史时自行补齐历史或显式选定已有基准。
 
-PIC 的 `dev/1d-pic-knowledge-migration` 以 `48028c9241c02371a38aebd5aae64f8224748d2b` 为目标、`e20aa4fa6f45714a4a32067c11965f1a5ed09275` 为基准。在真实 Git 2.43.0 下，已发布的 alpha.1 复现了 `unknown option: --no-lazy-fetch`。alpha.2 完成了读取和静态构建，输出元数据匹配两侧 SHA。PIC 的 `check` 返回 1，包含 17 项错误和 10 项未知诊断，例如部分实验源文件缺少覆盖，部分原始链接指向工作区外。PIC 未修改。后续在 PIC 的 `preview.toml` 将 `[tool].version` 更新为 `0.2.0-alpha.2` 即可触发正常的构建验收，并在日志打印 `git --version` 以确认 Cloudflare 实际版本。
+PIC 的 `dev/1d-pic-knowledge-migration` 以 `48028c9241c02371a38aebd5aae64f8224748d2b` 为目标、`e20aa4fa6f45714a4a32067c11965f1a5ed09275` 为基准。在真实 Git 2.43.0 下，已发布的 alpha.1 复现了 `unknown option: --no-lazy-fetch`。alpha.2 完成了读取和静态构建，输出元数据匹配两侧 SHA。PIC 的 `check` 返回 1，包含 17 项错误和 10 项未知诊断，例如部分实验源文件缺少覆盖，部分原始链接指向工作区外。PIC 未修改。后续在 PIC 的 `preview.toml` 将 `[tool].version` 更新为 `0.2.0-alpha.3` 即可触发正常的构建验收，并在日志打印 `git --version` 以确认 Cloudflare 实际版本。
+
+### 发行平台
+
+`-alpha` 标签只在 Ubuntu runner 构建 Linux x86_64 musl，提供 Cloudflare Workers Builds 使用的 `claristruct-x86_64-unknown-linux-musl`、其 tar.gz 压缩包和 `SHA256SUMS`。正式版标签、手动运行和针对 main 的 PR 保留 Linux x86_64、macOS ARM64 和 Windows x86_64 的构建矩阵。
