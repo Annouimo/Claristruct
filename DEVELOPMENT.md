@@ -1,3 +1,5 @@
+> **Alpha 7 说明：** 当前施工入口是 [HANDOFF.md](HANDOFF.md)。下文记录 Alpha 6 的构建方法、既有行为与历史验收，不要求新版本继续实现旧检查、Agent 自查或门禁。保留适用的构建、安全与发行说明，实施后按实际结果更新。
+
 # Claristruct 知识工作区
 
 开发入口是 [实施交接](HANDOFF-KNOWLEDGE-WORKSPACE.md)。[工作区协议](KNOWLEDGE-WORKSPACE.md)定义产品语义。[改造指南](WORKSPACE-MIGRATION.md)链接两套完整样例。当前分支以 MDX 开发提交 9b27a34e09e72101d8574ae8166ebbef331c0379 为基线。其所含 Git、源码分析、内嵌前端和 MDX 构建能力继续复用。
