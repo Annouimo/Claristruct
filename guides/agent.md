@@ -1,3 +1,5 @@
+> **Alpha 7 说明：** 本文记录 Alpha 6 的旧操作方式；不再规定新版本 AI 的工作过程。当前实施以 [HANDOFF.md](../HANDOFF.md) 为准，旧检查和自查要求不再有效。实施时将本指南精简为实际工具说明。
+
 # Claristruct Agent Guide
 
 1. Run claristruct doctor --project PATH. Check the selected workspace, not only the Git root.
