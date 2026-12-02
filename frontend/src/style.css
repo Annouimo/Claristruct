@@ -32,11 +32,8 @@ small { color:var(--muted) }
 .reader-bar { min-height:46px; padding:5px 16px; flex-wrap:wrap; flex-shrink:0; position:relative; z-index:5 }
 .bar-spacer { flex:1 }
 .manuscript { min-width:0; overflow:auto; overscroll-behavior:contain; scroll-padding-top:25px }
-.document-path { justify-content:space-between; padding:0 0 5px; margin-bottom:14px; color:var(--muted); font:12px/1.6 var(--mono); overflow-wrap:anywhere }
-.document-path button { flex:none; font:12px system-ui,sans-serif }
 .prose { font-size:15px; line-height:1.7; overflow-wrap:anywhere }
-.prose :is(p,ul,ol,blockquote) { margin-block:0.55em }
-.prose :is(p,ul,ol,blockquote) { max-inline-size:82ch }
+.prose :is(p,ul,ol,blockquote) { margin-block:0.55em; max-inline-size:94ch }
 .prose mark { background:var(--add-strong); color:inherit; border-radius:2px; box-decoration-break:clone; -webkit-box-decoration-break:clone }
 .snapshot-base .prose mark { background:var(--remove-strong); color:inherit }
 .prose > :first-child { margin-top:0 }
@@ -51,15 +48,7 @@ small { color:var(--muted) }
 .prose th,.prose td { border:1px solid var(--border); padding:4px 9px; text-align:left }
 .prose blockquote { margin-inline:0; padding-left:12px; border-left:1px solid var(--border); color:var(--muted) }
 .prose math[display=block] { max-width:100%; overflow:auto; padding-block:.3em }
-.change-index,.diagnostics { margin-top:32px; border-top:1px solid var(--border); padding-top:11px }
-.change-index h2 { font-size:19px; margin:0 0 13px }
-.index-file { border-top:1px solid var(--border); padding:8px 0 }
-.index-heading { display:flex; align-items:center; gap:8px; justify-content:space-between }
-.index-heading button { flex:none }
-.index-file h3 { margin:0; overflow-wrap:anywhere; font:600 12px/1.5 var(--mono) }
-.index-entry { scroll-margin-top:15px; padding:1px 5px; margin-block:3px; border-radius:5px }
-.index-entry button { display:inline-flex; gap:10px; font:12px/1.6 var(--mono) }
-.no-change,.empty-source,.diagnostics { color:var(--muted) }
+.empty-source { color:var(--muted) }
 .source-file { min-width:0 }
 .source-file + .source-file { margin-top:14px }
 .source-path { color:var(--muted); font-size:12px; flex-wrap:wrap; padding:5px 10px }
@@ -85,7 +74,6 @@ small { color:var(--muted) }
 .raw-diff { margin:0; padding:12px 15px; font-size:12px }
 .message { padding:5px 18px; background:var(--selection); color:var(--blue); overflow-wrap:anywhere }
 .message.error { color:var(--remove-ink); background:var(--remove) }
-#reference-text { width:100%; min-height:5em; font:12px var(--mono) }
 
 
 /* Reader: one primary reading surface, one compact research tree. */
@@ -123,7 +111,8 @@ small { color:var(--muted) }
 .return-link { color:var(--blue); margin:0 0 12px; padding-inline:0; text-align:left }
 .knowledge-link { color:var(--blue); text-decoration:underline; text-underline-offset:.2em; padding-inline:0; text-align:left }
 .field-item { position:relative; min-width:0; margin-block:8px; scroll-margin-top:16px }
-.field-item > :first-child { margin-block-start:0 }
+.field-item > :first-child,.field-item > .sr-only + :not(.sr-only) { margin-block-start:0 }
+.sr-only { position:absolute; width:1px; height:1px; margin:-1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; border:0 }
 .field-item > :last-child { margin-block-end:0 }
 .object-interface { margin:0; border:0; padding:0 }
 .knowledge-record { margin:0; padding:0; border:0 }
@@ -145,11 +134,14 @@ small { color:var(--muted) }
 .change-removed { border-color:var(--remove-ink) }
 .change-unknown { border-color:var(--muted) }
 .change-modified:not(:has(mark)):not(:has(.diff-add,.diff-remove)):not(:has(> .knowledge-record)) { border-color:var(--blue) }
+.change-modified:has(> .knowledge-record):not(:has(.field-change,.diff-add,.diff-remove,mark)) { border-inline-start:2px solid var(--blue); padding-inline-start:10px; margin-inline-start:-12px }
 .change-added .change-added,.change-removed .change-removed,
 .change-added .change-modified,.change-removed .change-modified {
   border:0; padding-inline-start:0; margin-inline-start:0;
 }
 .comparison-note { display:block; font-size:12px; color:var(--muted); margin-block-end:4px }
+.document-changed:not(:has(mark)) { border-inline-start:2px solid var(--blue); padding-inline-start:10px; margin-inline-start:-12px }
+.field-change .document-changed:not(:has(mark)) { border:0; padding-inline-start:0; margin-inline-start:0 }
 .document-actions { display:flex; gap:6px; margin-block:4px 0; align-items:center }
 
 /* Navigation has independent number, title, disclosure and change positions. */
