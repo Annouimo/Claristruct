@@ -3,7 +3,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, extname, resolve } from 'node:path'
@@ -122,30 +122,43 @@ test('real PIC references, navigation, local diff and isolated experiment', asyn
       try { return Boolean(parent.document.body) } catch { return false }
     })).toBe(false)
     await page.getByRole('button', { name: '关闭' }).click()
-    await page.getByRole('button', { name: '下一对象 →' }).click()
+    await page.keyboard.press('ArrowRight')
     await expect(page.getByRole('heading', { name: '粒子状态' })).toBeVisible()
     await page.getByRole('button', { name: '位置更新 ↗' }).click()
     await expect(page.getByRole('dialog').getByText(/按速度和时间步长/)).toBeVisible()
     await page.getByRole('button', { name: '打开知识对象' }).click()
     await expect(page.getByRole('heading', { name: '位置更新' })).toBeVisible()
     const source = page.getByRole('region', { name: 'src/pic1d/kernels/drift.py' })
-    await expect(source.locator('.hljs-keyword').first()).toBeVisible()
+    await page.emulateMedia({ colorScheme: 'light' })
+    await expect(source.locator('.hljs-keyword').first()).toHaveCSS('color', 'rgb(103, 64, 99)')
+    await expect(source.locator('.symbol').first()).toBeVisible()
+    expect((await source.locator('.code-line code').allTextContents()).some(line => line.startsWith('    '))).toBe(true)
+    await expect(page.getByRole('button', { name: '下一对象 →' })).toBeHidden()
     await source.getByRole('button', { name: /反向关联/ }).first().click()
     await expect(page.getByRole('dialog').getByText('反向关联', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: '关闭' }).click()
     await source.getByRole('button', { name: '深入阅读' }).click()
-    await expect(page.getByRole('dialog').getByText(/原引用范围/)).toBeVisible()
+    const deep = page.getByRole('dialog')
+    await expect(deep.getByRole('button', { name: '扩大到整文件' })).toBeVisible()
+    await expect(deep.locator('.knowledge-source')).toHaveCount(1)
+    await expect(deep.locator('.hljs-keyword').first()).toHaveCSS('color', 'rgb(103, 64, 99)')
+    await deep.getByRole('button', { name: /反向关联/ }).first().click()
+    await deep.getByRole('button', { name: '返回' }).click()
+    await expect(deep.getByRole('button', { name: '扩大到整文件' })).toBeVisible()
     await page.getByRole('button', { name: '关闭' }).click()
     await page.getByRole('button', { name: /^变更索引/ }).click()
     const changes = page.getByRole('dialog')
     await changes.locator('.index-file').filter({ hasText: 'src/pic1d/domain/particles.py' }).getByRole('button', { name: '文件 Diff' }).click()
+    await expect(changes.locator('.comparison-line').first()).toBeVisible()
+    await changes.getByRole('button', { name: '原始 patch' }).click()
     await expect(changes.locator('.raw-diff')).toContainText('particles.py')
-    await page.getByRole('button', { name: '关闭' }).click()
-    await page.getByRole('button', { name: '目标知识' }).click()
+    await page.keyboard.press('Escape')
     await screenshot(page, 'workspace-pic.png')
     await page.emulateMedia({ colorScheme: 'dark' })
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(page.getByRole('navigation', { name: '知识目录' })).toBeVisible()
+    await expect(source.locator('.hljs-keyword').first()).toHaveCSS('color', 'rgb(223, 178, 215)')
+    await expect(page.getByRole('button', { name: '下一对象 →' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
     await screenshot(page, 'workspace-pic-narrow-dark.png')
   } finally { await stop(child) }
@@ -237,4 +250,216 @@ test('invalid workspace is readable; check fails without executing code', async 
     await expect(page.getByRole('dialog').locator('.raw-diff')).toContainText('knowledge.toml')
     await expect(page.getByRole('dialog').locator('.raw-diff')).not.toContainText('SECRET_SENTINEL')
   } finally { if(child) await stop(child); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('declared Markdown is pinned to its own snapshot and cannot export adjacent repository files', async ({page, request}) => {
+  const root = mkdtempSync(join(tmpdir(), 'claristruct-documents-'))
+  let running: Awaited<ReturnType<typeof serve>> | undefined
+  const exportRoot = mkdtempSync(join(tmpdir(), 'claristruct-aux-bundle-'))
+  try {
+    git(root, 'init', '-q')
+    const project = join(root, 'project')
+    minimal(project)
+    mkdirSync(join(root, 'other'))
+    mkdirSync(join(root, '.claristruct'))
+    writeFileSync(join(root, 'AGENTS.md'), '# Committed rules\n\n[Undeclared](private.md)\n')
+    writeFileSync(join(root, 'private.md'), 'PRIVATE_SENTINEL')
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWdkAAAAASUVORK5CYII=', 'base64')
+    writeFileSync(join(root, 'approved.png'), png)
+    writeFileSync(join(root, 'unlisted.png'), png)
+    writeFileSync(join(root, 'ignored.md'), 'IGNORE_SENTINEL')
+    writeFileSync(join(root, '.claristructignore'), 'ignored.md\n')
+    writeFileSync(join(root, '.claristruct', 'review.json'), 'RECORD_SENTINEL')
+    writeFileSync(join(root, 'other', 'claristruct.toml'), 'title="Other"')
+    writeFileSync(join(root, 'other', 'design.md'), 'OTHER_SENTINEL')
+    symlinkSync('private.md', join(root, 'shortcut.md'))
+    writeFileSync(join(project, 'local.md'), '# Local notes\n\n$E = mc^2$\n\n```typescript\nconst reading: number = 1\n```\n')
+    const schema = join(project, 'claristruct.toml')
+    writeFileSync(schema, `
+[[fields]]
+name="heading"
+type="title"
+required=true
+description="Name the object within its scope."
+[[documents]]
+title="Local notes"
+path="local.md"
+[[documents]]
+title="Collaboration"
+path="repo:/AGENTS.md"
+resources=["repo:/approved.png"]
+[[documents]]
+title="External workspace"
+path="repo:/other/design.md"
+[[documents]]
+title="Ignored"
+path="repo:/ignored.md"
+[[documents]]
+title="Symlink"
+path="repo:/shortcut.md"
+[[documents]]
+title="Escape"
+path="repo:/../private.md"
+[external.tools]
+title="Tool reference"
+scope="Only the declared interface"
+source="https://example.com/"
+`)
+    const base = commit(root)
+    writeFileSync(join(root, 'AGENTS.md'), '# Revised committed rules\n\n![Approved](approved.png) ![Unlisted](unlisted.png)\n')
+    const target = commit(root)
+    writeFileSync(join(root, 'AGENTS.md'), '# UNCOMMITTED_SENTINEL\n')
+    running = await serve({project, base, target})
+    const data = await model(request, running.url)
+    expect(data.workspace.coverage['local.md'].category).toBe('direct')
+    expect(data.workspace.coverage['repo:/AGENTS.md'].owner).toBeNull()
+    expect(data.workspace.coverage['repo:/approved.png']?.via).toBe('repo:/AGENTS.md')
+    expect(data.files.some(file => file.path === 'repo:/unlisted.png')).toBe(false)
+    expect(data.workspace.diagnostics.filter(item => item.category === 'structure')).toHaveLength(4)
+    expect(data.knowledge_changes).toContainEqual(expect.objectContaining({kind:'document', key:'repo:/AGENTS.md', status:'modified'}))
+    const excluded = /PRIVATE_SENTINEL|IGNORE_SENTINEL|OTHER_SENTINEL|RECORD_SENTINEL|UNCOMMITTED_SENTINEL/
+    expect(JSON.stringify(data)).not.toMatch(excluded)
+    const context = JSON.parse(cli('read','--project',project,'--target',target,'--base',base,'--object','.','--context'))
+    expect(context.context.target).toBe(target)
+    expect(context.context.documents.map((doc: {path:string}) => doc.path)).toEqual(['local.md','repo:/AGENTS.md'])
+    expect(JSON.stringify(context)).not.toMatch(excluded)
+    const out = join(exportRoot, 'site')
+    cli('build','--project',project,'--base',base,'--target',target,'--scope','.','--output',out)
+    const staticData = readFileSync(join(out, 'api', 'reader.json'), 'utf8')
+    expect(staticData).not.toMatch(excluded)
+    expect(JSON.parse(staticData).model.workspace).toEqual(data.workspace)
+
+    await page.goto(running.url)
+    const directory = page.getByRole('navigation', { name: '知识目录' })
+    await expect(directory.getByRole('button', { name:'Collaboration', exact:true })).toBeHidden()
+    await directory.getByRole('button', { name:'展开 工作区', exact:true }).click()
+    await directory.getByRole('button', { name:'Collaboration', exact:true }).click()
+    await expect(page.getByRole('heading', { name:'Revised committed rules' })).toBeVisible()
+    await expect(page.getByRole('img', {name:'Approved'})).toHaveAttribute('src', /^data:image\/png;base64,/)
+    await expect(page.getByRole('img', {name:'Unlisted'})).toHaveCount(0)
+    await page.getByRole('button', { name:'基准知识', exact:true }).click()
+    await expect(page.getByRole('heading', { name:'Committed rules' })).toBeVisible()
+    await directory.getByRole('button', { name:'Local notes', exact:true }).click()
+    await expect(page.locator('.knowledge-page math')).toBeVisible()
+    await expect(page.locator('.knowledge-page pre .hljs-keyword').first()).toBeVisible()
+    await page.keyboard.press('ArrowRight')
+    await expect(page.getByRole('heading', { name:'Collaboration', exact:true })).toBeVisible()
+    await directory.getByRole('button', { name:'展开 外部知识', exact:true }).click()
+    await directory.getByRole('button', { name:'Tool reference', exact:true }).click()
+    await expect(page.getByRole('heading', { name:'Tool reference', exact:true })).toBeVisible()
+    await page.getByRole('button', { name:'帮助', exact:true }).click()
+    await expect(page.getByRole('dialog').getByText('Esc', {exact:true})).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog')).toBeHidden()
+    await screenshot(page, 'auxiliary-navigation.png')
+  } finally { if (running) await stop(running.child); rmSync(root, {recursive:true,force:true}); rmSync(exportRoot, {recursive:true,force:true}) }
+})
+
+test('real PIC publication preserves auxiliary documents and source colors under a subpath', async ({page}) => {
+  const directory = process.env.PIC_OPTIMIZATION_SITE
+  test.skip(!directory, 'Set PIC_OPTIMIZATION_SITE to the fixed PIC acceptance build')
+  const host = createServer(async (req, res) => {
+    const mime: Record<string, string> = {'.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.json':'application/json'}
+    const pathname = req.url?.split('?')[0]
+    if (!pathname?.startsWith('/reading/pic/') || pathname.includes('..')) { res.writeHead(404).end(); return }
+    try {
+      const path = join(directory!, pathname.slice('/reading/pic/'.length) || 'index.html')
+      res.writeHead(200, {'content-type':mime[extname(path)]}).end(await readFile(path))
+    } catch { res.writeHead(404).end() }
+  })
+  host.listen(0, '127.0.0.1')
+  await once(host, 'listening')
+  const url = 'http://127.0.0.1:' + (host.address() as {port:number}).port + '/reading/pic/'
+  try {
+    await page.route('**/*', route => route.request().method() === 'GET' && route.request().url().startsWith(url)
+      ? route.continue() : route.abort())
+    await page.emulateMedia({colorScheme:'light'})
+    await page.goto(url)
+    await expect(page.getByText(/静态快照/)).toBeVisible()
+    const dir = page.getByRole('navigation', {name:'知识目录'})
+    await dir.getByRole('button', {name:'展开 工作区', exact:true}).click()
+    await dir.getByRole('button', {name:'协作规则', exact:true}).click()
+    await expect(page.getByRole('heading', {name:'协作规则', exact:true})).toBeVisible()
+    await expect(page.locator('.knowledge-page .prose')).toContainText(/审核/)
+    await screenshot(page, 'real-pic-workspace.png')
+    await page.getByRole('button', {name:'基准知识', exact:true}).click()
+    await expect(page.getByRole('heading', {name:'此快照中没有对应节点'})).toBeVisible()
+    await page.getByRole('button', {name:'目标知识', exact:true}).click()
+    await page.getByRole('button', {name:'原始文件', exact:true}).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', {name:'particles/motion/free_drift/drift.py', exact:true}).click()
+    const baseKeyword = dialog.locator('.hljs-keyword').first()
+    await expect(baseKeyword).toHaveCSS('color','rgb(103, 64, 99)')
+    await expect(dialog.locator('.code-line').first()).toHaveAttribute('data-line','1')
+    await expect(dialog.locator('.code-line code').filter({hasText:'def '})).not.toHaveCount(0)
+    await screenshot(page, 'real-pic-source.png')
+    await page.emulateMedia({colorScheme:'dark'})
+    await expect(baseKeyword).toHaveCSS('color','rgb(223, 178, 215)')
+    await dialog.getByRole('button', {name:'查看基准原文'}).click()
+    await expect(dialog.locator('.code-line').first()).toHaveAttribute('data-side','base')
+    await dialog.getByRole('button', {name:'返回'}).click()
+    await expect(dialog.getByRole('button', {name:'particles/motion/free_drift/drift.py', exact:true})).toBeVisible()
+  } finally { host.close() }
+})
+
+test('comparison resolves both symbol ranges and preserves independent directory and keyboard focus', async ({page, request}) => {
+  const root = mkdtempSync(join(tmpdir(), 'claristruct-range-'))
+  let running: Awaited<ReturnType<typeof serve>> | undefined
+  try {
+    git(root, 'init', '-q')
+    minimal(root)
+    writeFileSync(join(root, 'claristruct.toml'), `
+[[fields]]
+name="heading"
+type="title"
+required=true
+[[fields]]
+name="evidence"
+type="code"
+[[fields]]
+name="summary"
+type="text"
+`)
+    writeFileSync(join(root, 'knowledge.toml'), 'heading="Research root"\nevidence="impl.py#symbol:compute"\nsummary="Initial statement"\n')
+    writeFileSync(join(root, 'impl.py'), 'def compute():\n    """Evidence\n    stays on two lines."""\n    # Keep this comment\n    return 1\n')
+    for (let i = 0; i < 35; i++) {
+      const directory = join(root, 'child-' + String(i).padStart(2,'0'))
+      mkdirSync(directory)
+      writeFileSync(join(directory, 'knowledge.toml'), 'heading="Knowledge ' + i + '"\n')
+    }
+    const base = commit(root)
+    writeFileSync(join(root, 'knowledge.toml'), 'heading="Research root"\nevidence="impl.py#symbol:compute"\nsummary="Revised statement"\n')
+    writeFileSync(join(root, 'impl.py'), '# new header\n\ndef compute():\n    """Evidence\n    stays on two lines."""\n    # Keep this comment\n    return 2\n')
+    const target = commit(root)
+    running = await serve({project:root,base,target})
+    const data = await model(request, running.url)
+    expect(data.knowledge_changes?.find(change => change.key === '.')?.fields).toEqual(['summary'])
+    await page.emulateMedia({colorScheme:'light'})
+    await page.goto(running.url)
+    const main = page.getByRole('article', {name:'知识对象'})
+    const source = main.getByRole('region', {name:'impl.py'})
+    await expect(source.locator('.hljs-string').filter({hasText:'stays on two lines'})).toHaveCSS('color','rgb(63, 101, 59)')
+    await expect(source.locator('.hljs-comment').filter({hasText:'Keep this comment'})).toHaveCSS('color','rgb(98, 95, 83)')
+    await expect(source.locator('.hljs-number').last()).toHaveCSS('color','rgb(27, 83, 109)')
+    await source.getByRole('button', {name:'Diff', exact:true}).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByText(/基准范围 1–5 · 目标范围 3–7/)).toBeVisible()
+    await expect(dialog.locator('[data-side="base"][data-line="5"]')).toContainText('return 1')
+    await expect(dialog.locator('[data-side="target"][data-line="7"]')).toContainText('return 2')
+    await expect(dialog.locator('.edited.hljs-number').last()).toHaveCSS('color','rgb(27, 83, 109)')
+    await expect(dialog.getByText('new header')).toBeHidden()
+    await dialog.getByRole('button', {name:'展开上下文'}).click()
+    await expect(dialog.getByText(/new header/)).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', {name:'展开 Research root',exact:true}).click()
+    const directory = page.getByRole('navigation', {name:'知识目录'})
+    await directory.getByRole('button', {name:'Knowledge 34',exact:true}).click()
+    await expect(main.getByRole('heading', {name:'Knowledge 34'})).toBeVisible()
+    await page.getByLabel('目标版本').focus()
+    await page.keyboard.press('ArrowLeft')
+    await expect(main.getByRole('heading', {name:'Knowledge 34'})).toBeVisible()
+    await directory.getByRole('button', {name:'Knowledge 34',exact:true}).focus()
+    await page.keyboard.press('ArrowLeft')
+    await expect(main.getByRole('heading', {name:'Knowledge 33'})).toBeVisible()
+  } finally { if (running) await stop(running.child); rmSync(root, {recursive:true,force:true}) }
 })

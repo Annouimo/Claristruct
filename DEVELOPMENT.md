@@ -71,3 +71,5 @@ PIC 的 `dev/1d-pic-knowledge-migration` 以 `48028c9241c02371a38aebd5aae64f8224
 ### 发行平台
 
 `-alpha` 标签只在 Ubuntu runner 构建 Linux x86_64 musl，提供 Cloudflare Workers Builds 使用的 `claristruct-x86_64-unknown-linux-musl`、其 tar.gz 压缩包和 `SHA256SUMS`。正式版标签、手动运行和针对 main 的 PR 保留 Linux x86_64、macOS ARM64 和 Windows x86_64 的构建矩阵。
+
+第一轮体验优化的基线、数据边界、冻结条目追踪和真实 PIC 静态包复现见 [验收报告](OPTIMIZATION-01-VERIFICATION.md)。

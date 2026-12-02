@@ -9,3 +9,5 @@
 5. 运行 claristruct check --project PATH 查看错误与分析未知。可用 serve 阅读部分可得内容。以 read --object PATH --json 获取对象及直接接口依赖。历史提交缺少 Schema 时使用差异索引和原始 Git Diff。
 
 提交工作区描述与内容后再运行 read、check、serve、mdx 或 build。默认读取 HEAD；历史比较可指定 --base 和 --target。
+
+使用 `[[documents]]` 声明有独立阅读价值的现有 Markdown，保留其原路径。用 `repo:/AGENTS.md` 等路径明确许可需要展示的仓库级文档。只在 `description` 记录字段应该承载什么。维护前运行 `claristruct read --project PATH --target SHA --object OBJECT --context`，先核对规则、父子作用域和直接依赖。覆盖错误应按文件目的处理。
