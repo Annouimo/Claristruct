@@ -1,3 +1,4 @@
+import { diffArrays, diffChars } from 'diff'
 import MarkdownIt from 'markdown-it'
 import { highlight } from './highlight'
 import { katex } from '@mdit/plugin-katex'
@@ -75,40 +76,65 @@ md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
 }
 export const render = (markdown: string, image?: (src: string) => string | undefined) => md.render(markdown, { image })
 
-export function changedSpan(text: string, other: string): [number, number] {
-  const a = [...text], b = [...other]
-  let start = 0, end = 0
-  while (start < a.length && start < b.length && a[start] === b[start]) start++
-  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++
-  return [a.slice(0, start).join('').length, text.length - a.slice(a.length - end).join('').length]
+export function changedSpans(text: string, other: string): [number, number][] {
+  const parts = diffChars(other, text, { maxEditLength: 1024, timeout: 25 })
+  if (!parts) return []
+  let offset = 0
+  return parts.flatMap(part => {
+    if (part.removed) return []
+    const start = offset
+    offset += part.value.length
+    return part.added ? [[start, offset] as [number, number]] : []
+  })
 }
 
-// Mark text only when the already-sanitized rendered blocks have the same
-// structure. A changed formula, link target or code block keeps the full block.
 export function renderChanged(markdown: string, comparison: string, image?: (src: string) => string | undefined) {
-  const html = render(markdown, image)
-  const parse = (text: string) => new DOMParser().parseFromString(text, 'text/html').body
-  const body = parse(html)
-  const other = parse(render(comparison))
-  const edits: { node: Text; start: number; end: number }[] = []
-  function compare(left: Node, right: Node): boolean {
+  const parse = (text: string) => new DOMParser().parseFromString(render(text, image), 'text/html').body
+  const body = parse(markdown)
+  const old = parse(comparison)
+  type Edit = { node: Text; spans: [number, number][] }
+  function compare(left: Node, right: Node, edits: Edit[]): boolean {
     if (left.isEqualNode(right)) return true
     if (left instanceof Text && right instanceof Text) {
-      const [start, end] = changedSpan(left.data, right.data)
-      if (start < end) edits.push({ node: left, start, end })
+      const spans = changedSpans(left.data, right.data)
+      if (spans.length) edits.push({ node: left, spans })
       return true
     }
     if (!(left instanceof Element) || !(right instanceof Element) || left.tagName !== right.tagName ||
       left.matches('math, pre, table') || left.childNodes.length !== right.childNodes.length ||
       left.attributes.length !== right.attributes.length ||
       [...left.attributes].some(attribute => right.getAttribute(attribute.name) !== attribute.value)) return false
-    return [...left.childNodes].every((node, index) => compare(node, right.childNodes[index]))
+    return [...left.childNodes].every((node, index) => compare(node, right.childNodes[index], edits))
   }
-  if (!compare(body, other)) return html
-  for (const { node, start, end } of edits) {
-    const mark = body.ownerDocument.createElement('mark')
-    mark.textContent = node.data.slice(start, end)
-    node.replaceWith(node.data.slice(0, start), mark, node.data.slice(end))
+  const parts = diffArrays([...old.children], [...body.children], {
+    comparator: (left, right) => left.isEqualNode(right), maxEditLength: 300, timeout: 25,
+  })
+  if (!parts) return body.innerHTML
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (!part.added) continue
+    const preceding = parts[i - 1]
+    if (preceding?.removed && preceding.value.length === 1 && part.value.length === 1) {
+      const block = part.value[0]
+      const edits: Edit[] = []
+      if (compare(block, preceding.value[0], edits) && edits.length) {
+        for (const { node, spans } of edits) {
+          const fragment = body.ownerDocument.createDocumentFragment()
+          let cursor = 0
+          for (const [start, end] of spans) {
+            fragment.append(node.data.slice(cursor, start))
+            const mark = body.ownerDocument.createElement('mark')
+            mark.textContent = node.data.slice(start, end)
+            fragment.append(mark)
+            cursor = end
+          }
+          fragment.append(node.data.slice(cursor))
+          node.replaceWith(fragment)
+        }
+        continue
+      }
+    }
+    for (const block of part.value) block.classList.add('diff-block')
   }
   return body.innerHTML
 }

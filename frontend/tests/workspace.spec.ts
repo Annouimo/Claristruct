@@ -510,3 +510,81 @@ test('launcher builds the same fixed model and returns to its homepage', async (
     await expect(page.getByRole('alert')).toContainText('Cannot resolve')
   } finally { await stop(launcher.child); await stop(direct.child) }
 })
+
+test('marks separate text edits on both sides and keeps changed math readable', async ({page}) => {
+  const root = mkdtempSync(join(tmpdir(), 'claristruct-inline-diff-'))
+  let running: Awaited<ReturnType<typeof serve>> | undefined
+  try {
+    git(root, 'init', '-q')
+    minimal(root)
+    writeFileSync(join(root, 'claristruct.toml'), `
+[[fields]]
+name="heading"
+type="title"
+required=true
+[[fields]]
+name="body"
+type="text"
+`)
+    const write = (one: string, two: string, number: number) => writeFileSync(join(root, 'knowledge.toml'),
+      'heading="Precision"\nbody=\'\'\'\n' + one + ' keep this middle phrase ' + two + '.\n\nUnchanged paragraph.\n\n$$ x = ' + number + ' $$\n\'\'\'\n')
+    write('AAA','BBB',1)
+    const base = commit(root)
+    write('XXX','YYY',2)
+    const target = commit(root)
+    running = await serve({project:root,base,target})
+    await page.goto(running.url)
+    const contents = page.locator('.knowledge-page')
+    const marks = contents.locator('mark')
+    await expect(marks).toHaveText(['XXX','YYY'])
+    await expect(contents.locator('.diff-block math')).toBeVisible()
+    await expect(contents.getByText('Unchanged paragraph.').locator('mark')).toHaveCount(0)
+    await page.getByRole('button',{name:'查看基准',exact:true}).click()
+    await expect(marks).toHaveText(['AAA','BBB'])
+    await page.goBack()
+    await expect(marks).toHaveText(['XXX','YYY'])
+    await page.goForward()
+    await expect(marks).toHaveText(['AAA','BBB'])
+    const menu = page.locator('.workspace-menu')
+    await menu.locator('summary').click()
+    await expect(menu).toHaveAttribute('open','')
+    await page.keyboard.press('Escape')
+    await expect(menu).not.toHaveAttribute('open','')
+    await expect(menu.locator('summary')).toBeFocused()
+  } finally { if (running) await stop(running.child); rmSync(root,{recursive:true,force:true}) }
+})
+
+test('latest PIC reader measures compact root and deep objects across migration', async ({page, request}) => {
+  const input = process.env.PIC_LATEST_FIXTURE
+  test.skip(!input, 'Set PIC_LATEST_FIXTURE to fixed PIC migration commits')
+  const f = fixture(input!)
+  const running = await start(['serve','--project',f.project,'--base',f.base,'--target',f.target,
+    '--compare-base','bd0d3b8','--port','0'])
+  try {
+    const data = await model(request,running.url)
+    await page.setViewportSize({width:1440,height:900})
+    await page.emulateMedia({colorScheme:'light'})
+    const measured: Record<string, unknown> = {}
+    for (const path of ['.','particles','particles/state','particles/state/initialization']) {
+      await page.goto(running.url + '#' + new URLSearchParams({object:path,side:'target'}))
+      await expect(page.locator('.object-title h1')).toContainText(data.workspace.objects[path].title)
+      measured[path] = await page.locator('.knowledge-sheet').evaluate(node => {
+        const sheet = node.getBoundingClientRect()
+        const parent = node.parentElement!.getBoundingClientRect()
+        const prose = node.querySelector('.prose p')?.getBoundingClientRect()
+        return {height:Math.round(sheet.height),viewport:Math.round(parent.height),width:Math.round(sheet.width),prose:Math.round(prose?.width ?? 0)}
+      })
+      await screenshot(page, 'reader-' + (path === '.' ? 'root' : path.replaceAll('/','-')) + '.png')
+    }
+    console.log('PIC layout geometry:', JSON.stringify(measured), JSON.stringify(
+      Object.fromEntries(Object.keys(measured).map(path => [path,data.workspace.reading_heights?.[path]?.estimate]))))
+    const last = 'particles/state/initialization'
+    await page.getByLabel('比较基准').selectOption('comparison-1')
+    await expect(page).toHaveURL(/comparison-1\//)
+    await expect(page.locator('.object-title h1')).toContainText(data.workspace.objects[last].title)
+    await page.setViewportSize({width:390,height:844})
+    await page.emulateMedia({colorScheme:'dark'})
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+    await screenshot(page,'reader-initialization-narrow-dark.png')
+  } finally { await stop(running.child) }
+})

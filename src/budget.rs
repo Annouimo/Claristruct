@@ -8,7 +8,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 /// Conservative layout contract, in CSS px. Calibrate using reader viewport
 /// tests, not the window size of the CLI process.
 pub const BUDGET: usize = 690;
-const WIDTH: usize = 84;
+const WIDTH: usize = 94;
 const LINE: usize = 24;
 const CODE_LINE: usize = 20;
 
@@ -147,9 +147,9 @@ pub fn inspect(
     let estimate = 52
         + wrapped(&object.title, 46) * 26
         + breakdown.iter().map(|(_, height)| height).sum::<usize>();
-    // Padding and line wrapping differ by font. The real 1440×900 PIC page
-    // needed about 14% more space than the raw block estimate.
-    let estimate = estimate * 114 / 100 + 12;
+    // 94ch is the reader's desktop prose measure. Keep a fixed padding
+    // allowance and a residual allowance for fonts, wrapping and block gaps.
+    let estimate = estimate * 110 / 100 + 36;
     let over = estimate.saturating_sub(BUDGET);
     let detail = ReadingHeight {
         estimate,

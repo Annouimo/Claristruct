@@ -17,6 +17,7 @@
   let panel = $state<{ type: 'changes' | 'checks' | 'object' | 'external' | 'mdx' | 'code' | 'file' | 'diff' | 'link' | 'help' | 'files'; path?: string; line?: number; range?: Range | null; oldRange?: Range | null; scoped?: boolean; fileSide?: Side; text?: string; whole?: boolean; raw?: boolean }>()
   let requestId = 0
   let changeCursor = ''
+  let leafCursor: {key:string; index:number} | undefined
   const backStack = $state<{ panel: NonNullable<typeof panel>; scroll: number }[]>([])
   let content = $state<HTMLDivElement>()
   const model = $derived(view?.model)
@@ -30,6 +31,11 @@
   const activeExternal = $derived(selected.startsWith('external:') ? workspace?.schema?.external[selected.slice(9)] : undefined)
   const order = $derived(workspace?.order ?? [])
   let workspaceMenuOpen = $state(false)
+  let workspaceMenu = $state<HTMLDetailsElement>()
+  type Anchor = { path: string; offset: number }
+  type Position = { anchor?: Anchor; top: number }
+  const positions = new Map<string, Position>()
+  let activeHash = location.hash
   const currentCommit = $derived(side === 'base' ? model?.base_commit : model?.target_commit)
   const checkState = $derived.by(() => {
     const statuses = Object.values(workspace?.checks ?? {})
@@ -77,24 +83,45 @@
     return change.kind === 'object' ? change.key : change.kind === 'schema' ? schemaNode :
       change.kind === 'document' ? documentNode(change.key) : externalNode(change.key)
   }
-  function openChange(change: KnowledgeChange) {
+  const leafSelector = '.change-added, .change-removed, .change-unknown, .change-modified, .diff-add, .diff-remove, .diff-block, .prose mark'
+  function changedLeaves() {
+    return Array.from(article?.querySelectorAll<HTMLElement>(leafSelector) ?? [])
+      .filter(item => !item.querySelector(leafSelector))
+  }
+  function visitChangeLeaf(amount: number) {
+    const key = side + ':' + selected
+    const leaves = changedLeaves()
+    const previous = leafCursor?.key === key ? leafCursor.index : amount > 0 ? -1 : leaves.length
+    const index = previous + amount
+    if (!leaves[index]) return false
+    leafCursor = {key,index}
+    leaves[index].scrollIntoView({block:'center'})
+    return true
+  }
+  function openChange(change: KnowledgeChange, direction = 1) {
     const useSide = change.status === 'removed' ? 'base' : change.status === 'added' ? 'target' : side
     choose(changeNode(change), useSide)
-    if (change.kind === 'object') void tick().then(() => {
-      // Prefer the actual changed leaf or source row, not an enclosing modified record.
-      const first = article?.querySelector('.change-added, .change-removed, .change-unknown, .change-modified:not(:has(> .knowledge-record)), .diff-add, .diff-remove')
-      first?.scrollIntoView({block:'center'})
-    })
+    if (change.kind === 'object') void tick().then(() => visitChangeLeaf(direction))
   }
   const objectChanges = $derived(model?.changes.filter(change => change.objects.includes(selected)) ?? [])
 
   function restore() {
-    const hash = new URLSearchParams(window.location.hash.slice(1))
+    if (activeHash !== location.hash && article) positions.set(activeHash, currentPosition())
+    activeHash = location.hash
+    const hash = new URLSearchParams(activeHash.slice(1))
     side = hash.get('side') === 'base' && !!view?.model.base ? 'base' : 'target'
     const path = hash.get('object')
     const ws = side === 'target' ? view?.model.workspace : view?.model.baseline_workspace
     selected = path === 'workspace:overview' ? (ws?.order[0] ?? schemaNode) : path ?? ws?.order[0] ?? (ws?.schema ? schemaNode : '')
     reveal()
+    const position = positions.get(activeHash)
+    const anchor = hash.get('anchor')
+    const offset = Number(hash.get('offset') ?? 0)
+    const mapped = anchor && side === 'base' ? mapReadingPath(anchor, 'target') : anchor
+    restorePosition(position ?? {
+      anchor: mapped && Number.isFinite(offset) ? {path: mapped, offset} : undefined,
+      top: Number(hash.get('scroll') ?? 0),
+    })
   }
   onMount(() => {
     void Promise.all([load(), comparisons()]).then(([next, entries]) => {
@@ -105,30 +132,50 @@
   })
   function selectComparison(path: string) {
     const root = currentFolder ? '../' : './'
-    location.assign(root + (path ? path + '/' : '') + location.hash)
+    const position = currentPosition()
+    const anchor = position.anchor && (side === 'target' ? position.anchor.path : mapReadingPath(position.anchor.path, side))
+    const hash = new URLSearchParams({object:selected, side, scroll:String(position.top)})
+    if (anchor && position.anchor) {
+      hash.set('anchor', anchor)
+      hash.set('offset', String(position.anchor.offset))
+    }
+    location.assign(root + (path ? path + '/' : '') + '#' + hash)
   }
 
-  // A matched item is a better reading anchor than an absolute scroll offset.
-  // Do not guess a corresponding record when comparison data is absent or ambiguous.
-  function readingAnchor() {
-    if (!article) return undefined
+  function currentPosition(): Position {
+    if (!article) return {top: 0}
     const top = article.getBoundingClientRect().top
-    const candidates = Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]'))
-      .filter(element => !element.querySelector('[data-item-path]') && element.getBoundingClientRect().bottom > top + 4)
-    const element = candidates[0]
-    if (!element?.dataset.itemPath) return undefined
-    const path = JSON.parse(element.dataset.itemPath) as string[]
+    const element = Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]'))
+      .find(item => !item.querySelector('[data-item-path]') && item.getBoundingClientRect().bottom > top + 4)
+    const path = element?.dataset.itemPath
+    return {top: article.scrollTop, anchor: element && path ? {path, offset: element.getBoundingClientRect().top - top} : undefined}
+  }
+  function mapReadingPath(key: string, from: Side): string | undefined {
+    let path: unknown
+    try { path = JSON.parse(key) } catch { return }
+    if (!Array.isArray(path) || path.length % 2 || !path.every(value => typeof value === 'string')) return
+    const matches = model?.item_comparisons?.[from]?.[selected]
     const mapped: string[] = []
-    const matches = model?.item_comparisons?.[side]?.[selected]
     for (let length = 2; length <= path.length; length += 2) {
       const entry = matches?.[JSON.stringify(path.slice(0, length))]
       if (entry?.counterpart == null || entry.status === 'unknown') break
       mapped.push(path[length - 2], String(entry.counterpart))
     }
-    return mapped.length ? {path: JSON.stringify(mapped), offset: element.getBoundingClientRect().top - top} : undefined
+    return mapped.length ? JSON.stringify(mapped) : undefined
+  }
+  function restorePosition(position: Position) {
+    const hash = activeHash
+    void tick().then(() => {
+      if (!article || activeHash !== hash) return
+      const element = position.anchor && Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]'))
+        .find(item => item.dataset.itemPath === position.anchor?.path)
+      if (element && position.anchor) article.scrollTop += element.getBoundingClientRect().top - article.getBoundingClientRect().top - position.anchor.offset
+      else article.scrollTop = Number.isFinite(position.top) ? position.top : 0
+    })
   }
   function choose(path: string, useSide: Side = side) {
     workspaceMenuOpen = false
+    leafCursor = undefined
     const ws = useSide === 'target' ? model?.workspace : model?.baseline_workspace
     if (!selected.includes(':') && path.includes(':')) {
       lastResearch = selected
@@ -136,25 +183,24 @@
     }
     const switching = useSide !== side && path === selected
     const returning = selected.includes(':') && path === lastResearch
-    const scroll = article?.scrollTop ?? 0
-    const anchor = switching ? readingAnchor() : undefined
+    const position = currentPosition()
+    positions.set(activeHash, position)
+    const mapped = switching && position.anchor && mapReadingPath(position.anchor.path, side)
     selected = path || ws?.order[0] || ''
     side = useSide
     reveal()
-    history.pushState(null, '', '#' + new URLSearchParams({ object: selected, side }))
-    if (switching || returning) void tick().then(() => {
-      if (!article) return
-      const element = anchor && Array.from(article.querySelectorAll<HTMLElement>('[data-item-path]')).find(item => item.dataset.itemPath === anchor.path)
-      if (element && anchor) article.scrollTop += element.getBoundingClientRect().top - article.getBoundingClientRect().top - anchor.offset
-      else article.scrollTo({top: returning ? lastResearchScroll : scroll})
-    })
-    else article?.scrollTo({ top: 0 })
+    const hash = '#' + new URLSearchParams({ object: selected, side })
+    if (hash !== activeHash) history.pushState(null, '', hash)
+    activeHash = hash
+    const anchor = mapped && position.anchor ? {...position.anchor, path:mapped} : undefined
+    restorePosition(switching ? {...position, anchor} : {top:returning ? lastResearchScroll : 0})
     if (dialog?.open) dialog.close()
   }
   function move(amount: number, onlyChanges = false) {
     if (!onlyChanges && selected.includes(':')) return
     if (onlyChanges) {
-      const topics = (model?.knowledge_changes ?? []).map(change => ({ id: changeNode(change), open: () => openChange(change) }))
+      if (!selected.includes(':') && visitChangeLeaf(amount)) return
+      const topics = (model?.knowledge_changes ?? []).map(change => ({ id: changeNode(change), open: () => openChange(change, amount) }))
       const files = [...changesByPath].filter(([, changes]) => !changes.some(change => change.objects.length))
         .map(([path]) => ({ id: 'file:' + path, open: () => selectChange(path) }))
       const places = [...topics, ...files]
@@ -169,7 +215,13 @@
     if (path) choose(path)
   }
   function key(event: KeyboardEvent) {
-    if (event.key === 'Escape' && workspaceMenuOpen) { workspaceMenuOpen = false; return }
+    if (event.key === 'Escape' && workspaceMenu?.open) {
+      workspaceMenu.open = false
+      workspaceMenuOpen = false
+      workspaceMenu?.querySelector('summary')?.focus()
+      event.preventDefault()
+      return
+    }
     if (workspaceMenuOpen || dialog?.open || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey ||
       (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, a, iframe, .code-window, [contenteditable]'))) return
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
@@ -201,9 +253,9 @@
     if (dialog?.open && panel) backStack.push({ panel: $state.snapshot(panel), scroll: content?.scrollTop ?? 0 })
     panel = value
     await tick()
+    if (!dialog?.open) dialog?.showModal()
     if (content) content.scrollTop = 0
     if (value.line !== undefined) content?.querySelector('[data-line="' + value.line + '"]')?.scrollIntoView({ block: 'center' })
-    if (!dialog?.open) dialog?.showModal()
   }
   async function back() {
     const previous = backStack.pop()
@@ -292,7 +344,14 @@
       return
     }
     const related = entries.flatMap(change => change.objects).find(path => workspace?.objects[path])
-    if (related) { choose(related); return }
+    if (related) {
+      choose(related)
+      const line = entries.find(item => item.side === side && item.line !== null)?.line
+      if (line) void tick().then(() => [...(article?.querySelectorAll<HTMLElement>('.knowledge-source') ?? [])]
+        .find(source => source.getAttribute('aria-label') === path)
+        ?.querySelector('[data-line="' + line + '"]')?.scrollIntoView({block:'center'}))
+      return
+    }
     const alternate = side === 'base' ? model?.workspace : model?.baseline_workspace
     const historical = entries.flatMap(change => change.objects).find(path => alternate?.objects[path])
     if (historical) { choose(historical, side === 'base' ? 'target' : 'base'); return }
@@ -300,12 +359,13 @@
   }
 </script>
 
-<svelte:window onhashchange={restore} onpopstate={restore} onkeydown={key} />
+<svelte:window onhashchange={restore} onpopstate={restore} onkeydown={key}
+  onpointerdown={event => { if (workspaceMenu?.open && event.target instanceof Node && !workspaceMenu.contains(event.target)) workspaceMenu.open = false }} />
 
 {#if view && model}
   <header class="reader-bar">
     {#if onhome}<button onclick={onhome} aria-label="启动首页">‹ 首页</button>{/if}
-    <details class="workspace-menu" bind:open={workspaceMenuOpen}>
+    <details class="workspace-menu" bind:open={workspaceMenuOpen} bind:this={workspaceMenu}>
       <summary class="project-name">{model.title}<span class="menu-caret" aria-hidden="true">⌄</span></summary>
       <div class="workspace-menu-content">
         <button onclick={() => choose('workspace:versions')}>版本信息</button>

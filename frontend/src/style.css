@@ -275,3 +275,7 @@ small { color:var(--muted) }
   .page-controls button { font-size:12px }
   .knowledge-sheet { padding-bottom:5rem }
 }
+.prose > .diff-block { border-inline-start:2px solid var(--add-ink); padding-inline-start:10px }
+.snapshot-base .prose > .diff-block { border-inline-start-color:var(--remove-ink) }
+.field-change:has(.diff-block) { border-inline-start-color:transparent }
+.document-changed:has(.diff-block) { border:0; padding-inline-start:0; margin-inline-start:0 }
