@@ -10,14 +10,14 @@
     cargo test --locked --release
     cargo build --locked --release --features embedded-ui
 
-Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 UI 的普通 Markdown 工作区只需要 Git 2.34+ 和浏览器。以下命令可直接操作本仓库自带的工作区；开发时默认比较 main 的 merge-base 与 HEAD 提交。
+Rust stable、C 编译器和 Node.js 24 用于构建 Claristruct。运行内嵌 UI 的普通 Markdown 工作区只需要 Git 2.34+ 和浏览器。以下命令可直接操作本仓库自带的工作区；本地维护默认检查磁盘，构建固定在提交。
 
     BIN="$PWD/target/release/claristruct"
     "$BIN" check --project examples/workspaces/python --base empty
     "$BIN" read --project examples/workspaces/python --object layers/drift --json
     "$BIN" serve --project examples/workspaces/principles --base empty
 
-工具向上定位 Git 根，从目标提交树中查找指定目录最近的 claristruct.toml。历史快照使用同一工作区位置并独立检查 Schema。通过 --base empty 比较空树，传 Git 引用可比较任意两个提交。目标默认 HEAD，暂存和未提交的内容不会进入快照。读、查和渲染默认不执行工程代码。check 的错误返回 1，单独的分析未知返回 2。可建立可信模型时，serve 和 build 继续提供诊断及可读内容。
+工具向上定位 Git 根，从目标提交树中查找指定目录最近的 claristruct.toml。历史快照使用同一工作区位置并独立检查 Schema。通过 --base empty 比较空树，传 Git 引用可比较任意两个提交。阅读和构建目标默认 HEAD，未提交内容仅进入本地维护捕获。读、查和渲染默认不执行工程代码。check 的错误返回 1，单独的分析未知返回 2。可建立可信模型时，serve 和 build 继续提供诊断及可读内容。
 
 ## 源码和版本边界
 
@@ -73,3 +73,11 @@ PIC 的 `dev/1d-pic-knowledge-migration` 以 `48028c9241c02371a38aebd5aae64f8224
 `-alpha` 标签只在 Ubuntu runner 构建 Linux x86_64 musl，提供 Cloudflare Workers Builds 使用的 `claristruct-x86_64-unknown-linux-musl`、其 tar.gz 压缩包和 `SHA256SUMS`。正式版标签、手动运行和针对 main 的 PR 保留 Linux x86_64、macOS ARM64 和 Windows x86_64 的构建矩阵。
 
 第一轮体验优化的基线、数据边界、冻结条目追踪和真实 PIC 静态包复现见 [验收报告](OPTIMIZATION-01-VERIFICATION.md)。
+
+## 本地维护与固定阅读产物
+
+`read`、`check`、`self-check` 默认捕获当前磁盘文件。用 `--target SHA` 复现提交。未传基准的磁盘读取以 HEAD 为比较基准，结果不会冒充提交。捕获是一遍读取，写入期间应重试。常规 `check` 直接分析捕获文件，无需准备基准或阅读产物。
+
+`build`、`serve` 和 MDX 构建仍只读取 Git 提交。运行 `claristruct` 打开本地首页。首页和 `serve` 都以同一静态 Build 函数生成并托管阅读页。通过 `--base` 设置第一组比较，重复使用 `--compare-base` 增加已打包的比较。等价基准按解析后的提交去重。启动器选择工作区绝对路径和目标引用，通过逗号列出基准。
+
+验收见 [第二轮验收](OPTIMIZATION-02-VERIFICATION.md)。受保护研究分支的集成及缺口见 [研究候选门禁](guides/research-gate.md)。

@@ -117,6 +117,110 @@ impl Version {
         )))
     }
 
+    /// Capture candidate files once without writing the index or executing hooks.
+    pub fn working(root: &Path, prefix: &str) -> Result<Self> {
+        let paths = git::git(
+            root,
+            &[
+                "ls-files",
+                "-zt",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                if prefix.is_empty() { "." } else { prefix },
+            ],
+        )?;
+        let mut version = Self {
+            commit: None,
+            files: BTreeMap::new(),
+        };
+        let directory = root.join(prefix);
+        if let Some(file) = Self::disk_file(&directory, IGNORE, true)? {
+            version.files.insert(IGNORE.into(), file);
+        }
+        let scope = scope(&version);
+        for path in paths
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let entry = std::str::from_utf8(path).context("Non-UTF-8 worktree path")?;
+            let (kind, path) = entry
+                .split_once(' ')
+                .context("Invalid Git worktree entry")?;
+            let untracked = kind == "?";
+            let Some(path) = crate::workspace::relative(path, prefix) else {
+                continue;
+            };
+            if path == RECORD || path == IGNORE || version.files.contains_key(&path) {
+                continue;
+            }
+            let generated = path
+                .split('/')
+                .any(|part| matches!(part, "node_modules" | ".venv" | ".ssh"));
+            if untracked && generated {
+                continue;
+            }
+            let filename = path.rsplit('/').next().unwrap_or_default();
+            let private = untracked
+                && (filename == ".env"
+                    || filename.starts_with(".env.")
+                    || filename.ends_with(".key")
+                    || filename.ends_with(".pem"));
+            if let Some(file) = Self::disk_file(
+                &directory,
+                &path,
+                !private && scope.as_ref().is_ok_and(|scope| scope(&path)),
+            )? {
+                version.files.insert(path, file);
+            }
+        }
+        Ok(version)
+    }
+
+    pub(crate) fn disk_file(directory: &Path, path: &str, read: bool) -> Result<Option<File>> {
+        use std::io::Read;
+        let Ok(local) = safe_path(directory, path) else {
+            return Ok(None);
+        };
+        let before = match fs::symlink_metadata(&local) {
+            Ok(info) if info.is_file() => info,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let size = usize::try_from(before.len())?;
+        let bytes = if read && size <= git::MAX_BLOB {
+            let mut bytes = Vec::new();
+            let handle = open_candidate(directory, path)?;
+            ensure!(
+                handle.metadata()?.is_file(),
+                "Candidate is not a regular file: {path}"
+            );
+            handle
+                .take((git::MAX_BLOB + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            let after = fs::symlink_metadata(&local)?;
+            ensure!(
+                after.is_file()
+                    && before.modified()? == after.modified()?
+                    && before.len() == after.len()
+                    && bytes.len() == size,
+                "File changed during capture: {path}. Retry"
+            );
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok(Some(File::new(
+            path.into(),
+            "100644".into(),
+            Some(size),
+            bytes,
+            None,
+        )))
+    }
+
     pub fn fingerprint(&self) -> String {
         let mut digest = Sha256::new();
         for file in self
@@ -132,6 +236,31 @@ impl Version {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
+}
+
+#[cfg(unix)]
+fn open_candidate(directory: &Path, path: &str) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let no_links = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut folder = open(directory, no_links | OFlags::DIRECTORY, Mode::empty())?;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return Ok(openat(folder, part, no_links | OFlags::NONBLOCK, Mode::empty())?.into());
+        }
+        folder = openat(folder, part, no_links | OFlags::DIRECTORY, Mode::empty())?;
+    }
+    anyhow::bail!("Missing candidate name")
+}
+
+#[cfg(not(unix))]
+fn open_candidate(directory: &Path, path: &str) -> Result<fs::File> {
+    let local = safe_path(directory, path)?;
+    ensure!(
+        fs::symlink_metadata(&local)?.is_file(),
+        "Candidate is not a regular file: {path}"
+    );
+    Ok(fs::File::open(local)?)
 }
 
 pub fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {

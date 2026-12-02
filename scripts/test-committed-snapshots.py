@@ -55,9 +55,12 @@ with tempfile.TemporaryDirectory(prefix="claristruct-snapshots-") as directory:
     untracked.mkdir()
     (untracked / "knowledge.toml").write_text('name = "Untracked object"', encoding="utf-8")
 
-    for selection in ((), ("--target", head)):
-        assert cli(project, "read", *read_args, *selection) == snapshot
-        assert cli(project, "check", "--base", "empty", "--json", *selection) == check
+    assert cli(project, "read", *read_args, "--target", head) == snapshot
+    assert cli(project, "check", "--base", "empty", "--json", "--target", head) == check
+    local = json.loads(cli(project, "read", "--base", "empty", "--json"))
+    assert local["input"] == "working-directory" and local["target"] is None
+    assert json.loads(check) != local["diagnostics"]
+    cli(project, "check", "--json", expected=1)
     dirty_site = outside / "dirty"
     cli(project, "build", "--base", "empty", "--scope", ".", "--output", dirty_site)
     for path in original_site.rglob("*"):
@@ -69,6 +72,10 @@ with tempfile.TemporaryDirectory(prefix="claristruct-snapshots-") as directory:
 
     # Commit one actual content change, then compare by HEAD and by the fixed SHA.
     config.write_bytes(original_config)
+    git(repo, "restore", "--", "study/.claristructignore")
+    (repo / "claristruct.toml").unlink()
+    shutil.rmtree(untracked)
+    git(repo, "restore", "--", "study/layers/drift/step.py")
     doc.write_bytes(original_doc + b"\nSecond committed edition.\n")
     git(repo, "add", "study/layers/drift/explanation.md")
     git(repo, "commit", "-qm", "Second edition")

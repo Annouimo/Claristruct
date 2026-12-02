@@ -22,6 +22,7 @@ export type Workspace = {
   coverage: Record<string, { owner: string | null; category: string; via: string | null }>
   dependencies: { source: string; line: number; import: string; target: string | null; owner: string | null; status: string }[]
   diagnostics: Diagnostic[]
+  reading_heights?: Record<string, {estimate:number; budget:number; over:number}>
   checks?: Record<string, "passed" | "not_run" | "error" | "warning" | "unknown">
 }
 export type Change = { id: string; path: string; side: 'target' | 'base' | 'metadata'; line: number | null; text: string; target_anchor: number | null; category: 'associated' | 'unassociated' | 'excluded'; objects: string[] }
@@ -30,31 +31,26 @@ export type Definition = Range & { name: string; signature: string; comment: str
 export type File = { path: string; before: string | null; after: string | null; identity: string; excluded: boolean; present_before: boolean; present_after: boolean; image_before: string | null; image_after: string | null }
 export type Diagnostic = { level: 'error' | 'warning' | 'design' | 'unknown'; path: string; detail: string; focus: number | null; category?: string; field?: string | null }
 export type Side = 'base' | 'target'
-export type View = { token: string; static_site: boolean; changed: boolean; repository: string; tool_version: string; mdx?: Record<string, Partial<Record<Side, string>>>; model: {
-  title: string; base: string | null; target: string | null; fingerprint: string; base_fingerprint: string | null; files: File[];
+export type CommitInfo = { id: string; title: string; message: string; author: string; time: string; parents: string[]; tags: string[] }
+export type Comparison = { path: string; base: string | null; commit: CommitInfo | null }
+export type View = { tool_version: string; mdx?: Record<string, Partial<Record<Side, string>>>; model: {
+  title: string; base: string | null; target: string | null; base_commit: CommitInfo | null; target_commit: CommitInfo | null; fingerprint: string; base_fingerprint: string | null; files: File[];
   workspace_prefix: string; workspace: Workspace; baseline_workspace: Workspace | null;
-  changes: Change[]; knowledge_changes?: KnowledgeChange[]; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
+  changes: Change[]; knowledge_changes?: KnowledgeChange[];
+  item_comparisons?: Partial<Record<Side, Record<string, Record<string, {status:'equal' | 'modified' | 'added' | 'unknown'; counterpart:number | null}>>>>; diagnostics: Diagnostic[]; definitions: Record<string, Definition[]>;
   labels: Record<string, Range>; base_labels: Record<string, Range>; base_definitions: Record<string, Definition[]>;
   base_selection: string; target_selection: string; base_strategy: string;
-  refs: { id: string; subject: string; names: string }[]; renames: [string, string][];
+  renames: [string, string][];
 } }
 
-type Action = { action: 'inspect' | 'refresh' } | { action: 'compare'; base: string; target: string }
-type Diff = { action: 'diff'; path: string | null }
-
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init)
+async function request<T>(url: string): Promise<T> {
+  const response = await fetch(url)
   if (!response.ok) throw new Error(await response.text())
   return response.json()
 }
-
 export const load = () => request<View>('./api/reader.json')
-const actionRequest = <T>(token: string, action: Action | Diff) => request<T>('./api/reader/' + token, {
-  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(action),
-})
-export const submit = (token: string, action: Action) => actionRequest<View>(token, action)
-export const diff = async (view: View, path: string | null) => {
-  if (!view.static_site) return actionRequest<string>(view.token, { action: 'diff', path })
+export const comparisons = () => request<Comparison[]>('./api/comparisons.json')
+export const diff = async (path: string | null) => {
   const all = await request<Record<string, string>>('./api/diff.json')
   return path === null ? Object.values(all).join('') : all[path] ?? ''
 }
@@ -167,25 +163,26 @@ export function contains(range: Range, line: number) {
 export const schemaNode = 'workspace:schema'
 export const documentNode = (path: string) => 'document:' + path
 export const externalNode = (id: string) => 'external:' + id
-export type NavNode = { id: string; title: string; children: NavNode[] }
+export type NavNode = { id: string; title: string; children: NavNode[]; number?: string }
 
 export function directory(workspace: Workspace | null | undefined): NavNode[] {
   if (!workspace?.schema) return []
-  const branches: NavNode[] = [
-    { id: 'branch:workspace', title: '工作区', children: [
-      { id: schemaNode, title: '工作区规范', children: [] },
-      ...(workspace.schema.documents ?? []).map(doc => ({ id: documentNode(doc.path), title: doc.title, children: [] })),
-    ] },
-    { id: 'branch:research', title: '研究知识', children: [] },
-    { id: 'branch:external', title: '外部知识', children: Object.entries(workspace.schema.external)
-      .map(([id, value]) => ({ id: externalNode(id), title: value.title, children: [] })) },
-  ]
+  const roots: NavNode[] = []
   const objects = new Map(workspace.order.map(id => [id, { id, title: workspace.objects[id]?.title ?? id, children: [] } as NavNode]))
   for (const [id, node] of objects) {
-    const parent = objects.get(workspace.objects[id]?.parent ?? '')
-    ;(parent ?? branches[1]).children.push(node)
+    const parentId = workspace.objects[id]?.parent
+    const parent = parentId && parentId !== '.' ? objects.get(parentId) : undefined
+    ;(parent?.children ?? roots).push(node)
   }
-  return branches
+  function number(nodes: NavNode[], parent = '') {
+    let index = 0
+    for (const node of nodes) {
+      if (node.id !== '.') node.number = parent + (++index)
+      if (node.children.length) number(node.children, node.number ? node.number + '.' : '')
+    }
+  }
+  number(roots)
+  return roots
 }
 
 export function descriptor(path: string) { return path === '.' ? 'knowledge.toml' : path + '/knowledge.toml' }
@@ -198,15 +195,4 @@ export function fieldLine(text: string | undefined, name: string | undefined) {
     return [field, '"' + field + '"', "'" + field + "'"].includes(key) && line.includes('=') ? [index + 1] : []
   })
   return matches.length === 1 ? matches[0] : undefined
-}
-
-export function comparableField(field: Field) {
-  const clean = (value: Field): unknown => ({
-    name: value.name, kind: value.kind, items: value.items.map(item => {
-      if (item.type === 'file') return { type: item.type, path: item.path, selector: item.selector }
-      if (item.type === 'record') return { type: item.type, fields: item.fields.map(clean) }
-      return item
-    }),
-  })
-  return JSON.stringify(clean(field))
 }

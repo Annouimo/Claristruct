@@ -8,7 +8,6 @@ use std::{
     process::Command,
 };
 
-pub const FRAME_POLICY: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 const BUILDER: &str = include_str!("../mdx-builder/build.mjs");
 const LOCK: &[u8] = include_bytes!("../mdx-builder/package-lock.json");
 const LIMIT: u64 = 32 * 1024 * 1024;

@@ -33,6 +33,8 @@ pub struct Model {
     pub title: String,
     pub base: Option<String>,
     pub target: Option<String>,
+    pub base_commit: Option<crate::git::CommitInfo>,
+    pub target_commit: Option<crate::git::CommitInfo>,
     pub fingerprint: String,
     pub base_fingerprint: Option<String>,
     pub workspace_prefix: String,
@@ -41,6 +43,8 @@ pub struct Model {
     pub files: Vec<DisplayFile>,
     pub changes: Vec<Change>,
     pub knowledge_changes: Vec<KnowledgeChange>,
+    pub item_comparisons:
+        BTreeMap<&'static str, BTreeMap<String, BTreeMap<String, ItemComparison>>>,
     pub diagnostics: Vec<Diagnostic>,
     pub definitions: BTreeMap<String, Vec<knowledge::Definition>>,
     pub labels: BTreeMap<String, Range>,
@@ -49,9 +53,7 @@ pub struct Model {
     pub base_selection: String,
     pub target_selection: String,
     pub base_strategy: &'static str,
-    pub refs: Vec<project::Reference>,
     pub renames: Vec<(String, String)>,
-    pub source_analysis: BTreeMap<String, BTreeMap<String, crate::analysis::FileAnalysis>>,
     pub work_record: Option<serde_json::Value>,
 }
 
@@ -66,6 +68,171 @@ pub struct DisplayFile {
     pub present_after: bool,
     pub image_before: Option<String>,
     pub image_after: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ItemComparison {
+    status: &'static str,
+    counterpart: Option<usize>,
+}
+
+fn without_ranges(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.get("type").and_then(serde_json::Value::as_str) == Some("file") {
+                object.remove("range");
+            }
+            object.values_mut().for_each(without_ranges);
+        }
+        serde_json::Value::Array(array) => array.iter_mut().for_each(without_ranges),
+        _ => {}
+    }
+}
+
+fn item_comparisons(
+    fields: &[crate::workspace::Value],
+    previous: &[crate::workspace::Value],
+    path: &mut Vec<String>,
+    result: &mut BTreeMap<String, ItemComparison>,
+) {
+    use crate::workspace::{Item, Kind};
+    let signature = |item: &Item| {
+        let mut value = serde_json::to_value(item).expect("serializable item");
+        without_ranges(&mut value);
+        value.to_string()
+    };
+    fn identity(item: &Item) -> Vec<(&str, &str)> {
+        fn code(item: &Item) -> Option<(&str, &str)> {
+            match item {
+                Item::File { path, selector, .. } => {
+                    Some((path, selector.as_deref().unwrap_or_default()))
+                }
+                _ => None,
+            }
+        }
+        match item {
+            Item::Record { fields } => {
+                let mut keys = fields
+                    .iter()
+                    .filter(|field| field.kind == Kind::Code)
+                    .flat_map(|field| field.items.iter().filter_map(code))
+                    .collect::<Vec<_>>();
+                keys.sort_unstable();
+                keys
+            }
+            item => code(item).into_iter().collect(),
+        }
+    }
+    for field in fields {
+        let old = previous
+            .iter()
+            .find(|other| other.name == field.name && other.kind == field.kind)
+            .map_or(&[][..], |other| other.items.as_slice());
+        let mut exact = BTreeMap::<_, std::collections::VecDeque<usize>>::new();
+        for (index, item) in old.iter().enumerate() {
+            exact.entry(signature(item)).or_default().push_back(index);
+        }
+        let pairs = field
+            .items
+            .iter()
+            .map(|item| {
+                exact
+                    .get_mut(&signature(item))
+                    .and_then(|indices| indices.pop_front())
+            })
+            .collect::<Vec<_>>();
+        let unmatched = (0..old.len())
+            .filter(|index| !pairs.contains(&Some(*index)))
+            .collect::<Vec<_>>();
+        path.push(field.name.clone());
+        for (index, item) in field.items.iter().enumerate() {
+            let (status, counterpart) = if let Some(other) = pairs[index] {
+                ("equal", Some(other))
+            } else if field.items.len() == 1
+                && old.len() == 1
+                && matches!((item, &old[0]), (Item::Text { .. }, Item::Text { .. }))
+            {
+                ("modified", Some(0))
+            } else {
+                let key = identity(item);
+                let matching = unmatched
+                    .iter()
+                    .copied()
+                    .filter(|index| !key.is_empty() && identity(&old[*index]) == key)
+                    .collect::<Vec<_>>();
+                if matching.len() == 1
+                    && field
+                        .items
+                        .iter()
+                        .filter(|item| identity(item) == key)
+                        .count()
+                        == 1
+                {
+                    ("modified", Some(matching[0]))
+                } else {
+                    (
+                        if unmatched.is_empty() {
+                            "added"
+                        } else {
+                            "unknown"
+                        },
+                        None,
+                    )
+                }
+            };
+            path.push(index.to_string());
+            result.insert(
+                serde_json::to_string(path).expect("serializable field path"),
+                ItemComparison {
+                    status,
+                    counterpart,
+                },
+            );
+            if let (Item::Record { fields }, Some(Item::Record { fields: other })) =
+                (item, counterpart.map(|index| &old[index]))
+            {
+                item_comparisons(fields, other, path, result);
+            }
+            path.pop();
+        }
+        path.pop();
+    }
+}
+
+pub fn inspect(
+    version: &Version,
+) -> (
+    crate::workspace::Workspace,
+    BTreeMap<String, Vec<knowledge::Definition>>,
+    BTreeMap<String, Range>,
+) {
+    let rules = project::scope(version);
+    let included = |path: &str| {
+        rules.as_ref().is_ok_and(|scope| scope(path))
+            && !path.match_indices('/').any(|(index, _)| {
+                version
+                    .files
+                    .contains_key(&format!("{}/claristruct.toml", &path[..index]))
+            })
+    };
+    let files = version
+        .files
+        .iter()
+        .filter(|(path, _)| included(path))
+        .map(|(path, file)| (path.clone(), file.clone()))
+        .collect();
+    let symbols = knowledge::analyze(&files);
+    let mut model = crate::workspace::inspect(version, &symbols.labels, &|path| !included(path));
+    model.diagnostics.extend(symbols.diagnostics);
+    if let Err(error) = rules {
+        model.diagnostics.push(knowledge::warning(
+            "error",
+            project::IGNORE,
+            format!("{error:#}"),
+        ));
+    }
+    crate::workspace::set_check(&mut model, "structure", true);
+    (model, symbols.definitions, symbols.labels)
 }
 
 pub fn build(
@@ -94,31 +261,9 @@ pub fn build(
         let scope = if old_side { &old_scope } else { &new_scope };
         scope.as_ref().is_ok_and(|scope| scope(path))
     };
-    let scan = |version: &Version, old_side: bool| {
-        let files = version
-            .files
-            .iter()
-            .filter(|(path, _)| included(old_side, path))
-            .map(|(path, file)| (path.clone(), file.clone()))
-            .collect();
-        let symbols = knowledge::analyze(&files);
-        let mut model =
-            workspace::inspect(version, &symbols.labels, &|path| !included(old_side, path));
-        model.diagnostics.extend(symbols.diagnostics);
-        let rules = if old_side { &old_scope } else { &new_scope };
-        if let Err(error) = rules {
-            model.diagnostics.push(knowledge::warning(
-                "error",
-                project::IGNORE,
-                format!("{error:#}"),
-            ));
-        }
-        workspace::set_check(&mut model, "structure", true);
-        (model, symbols.definitions, symbols.labels)
-    };
-    let (mut workspace, definitions, labels) = scan(target, false);
+    let (mut workspace, definitions, labels) = inspect(target);
     let (mut baseline_workspace, base_definitions, base_labels) = if let Some(base) = base {
-        let (ws, defs, labels) = scan(base, true);
+        let (ws, defs, labels) = inspect(base);
         (Some(ws), defs, labels)
     } else {
         (None, Default::default(), Default::default())
@@ -301,6 +446,25 @@ pub fn build(
     }
     let knowledge_changes =
         knowledge_changes(baseline_workspace.as_ref(), &workspace, &files, &changes);
+    let mut item_matches = BTreeMap::new();
+    if let Some(old) = &baseline_workspace {
+        for (side, current, previous) in [("base", old, &workspace), ("target", &workspace, old)] {
+            let per_object = current
+                .objects
+                .iter()
+                .map(|(path, object)| {
+                    let mut facts = BTreeMap::new();
+                    let old = previous
+                        .objects
+                        .get(path)
+                        .map_or(&[][..], |object| object.fields.as_slice());
+                    item_comparisons(&object.fields, old, &mut Vec::new(), &mut facts);
+                    (path.clone(), facts)
+                })
+                .collect();
+            item_matches.insert(side, per_object);
+        }
+    }
     let diagnostics = workspace.diagnostics.clone();
     let title = workspace
         .schema
@@ -321,6 +485,8 @@ pub fn build(
         title,
         base: old.commit.clone(),
         target: target.commit.clone(),
+        base_commit: None,
+        target_commit: None,
         fingerprint: target.fingerprint(),
         base_fingerprint: base.map(Version::fingerprint),
         workspace_prefix: String::new(),
@@ -329,6 +495,7 @@ pub fn build(
         files,
         changes,
         knowledge_changes,
+        item_comparisons: item_matches,
         diagnostics,
         definitions,
         labels,
@@ -337,23 +504,7 @@ pub fn build(
         base_selection: String::new(),
         target_selection: String::new(),
         base_strategy: "",
-        refs: vec![],
         renames: vec![],
-        source_analysis: ["target", "base"]
-            .into_iter()
-            .map(|side| {
-                let version = if side == "target" { target } else { old };
-                (
-                    side.into(),
-                    crate::analysis::files(
-                        version
-                            .files
-                            .values()
-                            .filter(|f| included(side == "base", &f.path)),
-                    ),
-                )
-            })
-            .collect(),
         work_record,
     })
 }
@@ -433,64 +584,6 @@ pub fn text_diff(model: &Model, path: Option<&str>) -> String {
     result
 }
 
-pub fn raw_diff(root: &std::path::Path, model: &Model, path: Option<&str>) -> Result<String> {
-    if model.changes.iter().any(|change| {
-        change.path.starts_with("repo:/")
-            || change.category == "excluded"
-            || model.files.iter().any(|file| {
-                file.path == change.path
-                    && (file.present_before != file.present_after)
-                    && change.side == "metadata"
-            })
-    }) {
-        return Ok(text_diff(model, path));
-    }
-    if let (Some(base), Some(target)) = (&model.base, &model.target) {
-        let rename = path.and_then(|path| {
-            model
-                .renames
-                .iter()
-                .find(|(from, to)| path == from || path == to)
-        });
-        let paths = model
-            .changes
-            .iter()
-            .map(|item| item.path.as_str())
-            .filter(|item| {
-                path.is_none_or(|path| *item == path)
-                    || rename.is_some_and(|(from, to)| *item == from || *item == to)
-            })
-            .collect::<BTreeSet<_>>();
-        if paths.is_empty() {
-            return Ok(String::new());
-        }
-        // Stay below platform argument limits. Exact snapshot diffs still cover
-        // larger sets and the empty-base comparisons without consulting live files.
-        if paths.iter().map(|path| path.len() + 3).sum::<usize>() < 20_000 {
-            let mut args = vec![
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--color=never",
-                "--find-renames",
-                base.as_str(),
-                target.as_str(),
-                "--",
-            ];
-            let paths = paths
-                .into_iter()
-                .map(|path| crate::workspace::joined(&model.workspace_prefix, path))
-                .collect::<Vec<_>>();
-            args.extend(paths.iter().map(String::as_str));
-            let patch = crate::git::git(root, &args)?;
-            if !patch.is_empty() {
-                return Ok(String::from_utf8_lossy(&patch).into());
-            }
-        }
-    }
-    Ok(text_diff(model, path))
-}
-
 fn knowledge_changes(
     base: Option<&crate::workspace::Workspace>,
     target: &crate::workspace::Workspace,
@@ -522,18 +615,6 @@ fn knowledge_changes(
                 fields,
             });
         };
-    fn without_ranges(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(object) => {
-                if object.get("type").and_then(serde_json::Value::as_str) == Some("file") {
-                    object.remove("range");
-                }
-                object.values_mut().for_each(without_ranges);
-            }
-            serde_json::Value::Array(array) => array.iter_mut().for_each(without_ranges),
-            _ => {}
-        }
-    }
     let field_text = |field: &Value| {
         let mut data = serde_json::to_value(field).expect("Knowledge fields are serializable");
         without_ranges(&mut data);
@@ -700,8 +781,65 @@ pub fn maintenance_context(model: &Model, current: &crate::workspace::Object) ->
     json!({
         "target": model.target, "base": model.base, "workspace": model.workspace_prefix,
         "schema": workspace.schema, "documents": documents, "checks": workspace.checks,
+        "reading_height": workspace.reading_heights.get(&current.path), "input": model.target_selection,
         "scope": summary(current)["scope"], "parent": parent, "children": children,
         "diagnostics": diagnostics,
         "changes": model.changes.iter().filter(|change| change.category != "excluded" && change.objects.contains(&current.path)).collect::<Vec<_>>()
     })
+}
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+    use crate::workspace::{Item, Kind, Value};
+
+    fn text(value: &str) -> Item {
+        Item::Text {
+            text: value.to_owned(),
+        }
+    }
+
+    fn record(value: &str) -> Item {
+        Item::Record {
+            fields: vec![Value {
+                name: "description".into(),
+                label: "description".into(),
+                kind: Kind::Text,
+                display: true,
+                items: vec![text(value)],
+            }],
+        }
+    }
+
+    fn design(values: Vec<Item>) -> Vec<Value> {
+        vec![Value {
+            name: "design".into(),
+            label: "design".into(),
+            kind: Kind::Record,
+            display: true,
+            items: values,
+        }]
+    }
+
+    #[test]
+    fn matches_same_records_before_classifying_insertions_and_ambiguous_edits() {
+        let base = design(vec![record("A"), record("A"), record("B")]);
+        let target = design(vec![
+            record("B"),
+            record("inserted"),
+            record("A"),
+            record("A"),
+        ]);
+        let mut facts = BTreeMap::new();
+        item_comparisons(&target, &base, &mut Vec::new(), &mut facts);
+        assert_eq!(facts[r#"["design","0"]"#].counterpart, Some(2));
+        assert_eq!(facts[r#"["design","1"]"#].status, "added");
+        assert_eq!(facts[r#"["design","2","description","0"]"#].status, "equal");
+        assert_eq!(facts[r#"["design","3"]"#].counterpart, Some(1));
+        let ambiguous = design(vec![record("different"), record("B")]);
+        let mut facts = BTreeMap::new();
+        item_comparisons(&ambiguous, &base, &mut Vec::new(), &mut facts);
+        assert_eq!(facts[r#"["design","0"]"#].status, "unknown");
+        assert_eq!(facts[r#"["design","1"]"#].status, "equal");
+    }
 }

@@ -3,19 +3,18 @@
   import MdxFrame from './MdxFrame.svelte'
   import { codeRows } from './codelines'
   import { languageFor } from './highlight'
-  import { comparableField, descriptor, diff, directory, documentNode, externalNode, fieldLine, load, referencePath, render, renderChanged, schemaNode, submit, type Field, type File, type Item, type KnowledgeChange, type NavNode, type Range, type SchemaField, type Side, type View } from './reader'
+  import { comparisons, descriptor, diff, directory, documentNode, externalNode, fieldLine, load, referencePath, render, renderChanged, schemaNode, type Comparison, type Field, type File, type Item, type KnowledgeChange, type NavNode, type Range, type SchemaField, type Side, type View } from './reader'
 
   let { onhome }: { onhome?: () => void } = $props()
   let view = $state.raw<View>()
   let side = $state<Side>('target')
   let selected = $state('')
-  let base = $state('auto')
-  let target = $state('HEAD')
-  let pending = $state(false)
+  let choices = $state<Comparison[]>([])
+  const currentFolder = location.pathname.match(/\/comparison-\d+\/$/)?.[0].slice(1, -1) ?? ''
   let error = $state('')
   let article = $state<HTMLElement>()
   let dialog: HTMLDialogElement
-  let panel = $state<{ type: 'changes' | 'settings' | 'checks' | 'object' | 'external' | 'mdx' | 'code' | 'reverse' | 'file' | 'diff' | 'link' | 'help' | 'files' | 'field' | 'document-comparison'; path?: string; line?: number; range?: Range | null; oldRange?: Range | null; scoped?: boolean; fileSide?: Side; text?: string; record?: Field[]; previous?: Field[]; whole?: boolean; raw?: boolean }>()
+  let panel = $state<{ type: 'changes' | 'checks' | 'object' | 'external' | 'mdx' | 'code' | 'file' | 'diff' | 'link' | 'help' | 'files'; path?: string; line?: number; range?: Range | null; oldRange?: Range | null; scoped?: boolean; fileSide?: Side; text?: string; whole?: boolean; raw?: boolean }>()
   let requestId = 0
   let changeCursor = ''
   const backStack = $state<{ panel: NonNullable<typeof panel>; scroll: number }[]>([])
@@ -29,11 +28,23 @@
   const expanded = $state<Record<string, boolean>>({})
   const activeDocument = $derived(workspace?.schema?.documents?.find(doc => documentNode(doc.path) === selected))
   const activeExternal = $derived(selected.startsWith('external:') ? workspace?.schema?.external[selected.slice(9)] : undefined)
-  const order = $derived(selected === schemaNode || selected.startsWith('document:')
-    ? branches[0]?.children.map(node => node.id) ?? [] : selected.startsWith('external:')
-      ? branches[2]?.children.map(node => node.id) ?? [] : workspace?.order ?? [])
+  const order = $derived(workspace?.order ?? [])
+  const workspaceNode = 'workspace:overview'
+  let lastResearch = $state('')
+  let lastResearchScroll = 0
+  const numbers = $derived.by(() => {
+    const result = new Map<string, string>()
+    function walk(items: NavNode[]) {
+      for (const item of items) {
+        if (item.number) result.set(item.id, item.number)
+        walk(item.children)
+      }
+    }
+    walk(branches)
+    return result
+  })
   const checkGroups = {
-    structure: '结构与引用', reading_chain: '阅读链', file_coverage: '文件覆盖',
+    reading_height: '阅读高度', structure: '结构与引用', reading_chain: '阅读链', file_coverage: '文件覆盖',
     code_coverage: '代码覆盖', dependency: '依赖一致性', changes: '变更完整性',
   }
   const checkLabels = { passed: '通过', not_run: '未执行', error: '错误', warning: '警告', unknown: '未知' }
@@ -59,6 +70,7 @@
   function openChange(change: KnowledgeChange) {
     const useSide = change.status === 'removed' ? 'base' : change.status === 'added' ? 'target' : side
     choose(changeNode(change), useSide)
+    if (change.kind === 'object') void tick().then(() => article?.querySelector('.field-change, .diff-add, .diff-remove')?.scrollIntoView({block:'center'}))
   }
   const objectChanges = $derived(model?.changes.filter(change => change.objects.includes(selected)) ?? [])
 
@@ -70,39 +82,45 @@
     selected = path ?? ws?.order[0] ?? (ws?.schema ? schemaNode : '')
     reveal()
   }
-  onMount(() => { void load().then(next => {
-    view = next
-    base = next.model.base_selection
-    target = next.model.target_selection
-    restore()
-  }).catch(reason => error = String(reason)) })
-
-  async function update(action: 'compare' | 'refresh' | 'inspect') {
-    if (!view || pending) return
-    pending = true
-    error = ''
-    try {
-      const next = await submit(view.token, action === 'compare' ? { action, base, target } : { action })
+  onMount(() => {
+    void Promise.all([load(), comparisons()]).then(([next, entries]) => {
       view = next
-      if (action !== 'inspect') restore()
-    } catch (reason) { error = String(reason) }
-    finally { pending = false }
+      choices = entries
+      restore()
+    }).catch(reason => error = String(reason))
+  })
+  function selectComparison(path: string) {
+    const root = currentFolder ? '../' : './'
+    location.assign(root + (path ? path + '/' : '') + location.hash)
   }
+
   function choose(path: string, useSide: Side = side) {
     const ws = useSide === 'target' ? model?.workspace : model?.baseline_workspace
+    if (!selected.includes(':') && path.includes(':')) {
+      lastResearch = selected
+      lastResearchScroll = article?.scrollTop ?? 0
+    }
+    const switching = useSide !== side && path === selected
+    const returning = selected.includes(':') && path === lastResearch
+    const scroll = article?.scrollTop ?? 0
     selected = path || ws?.order[0] || ''
     side = useSide
     reveal()
     history.pushState(null, '', '#' + new URLSearchParams({ object: selected, side }))
-    article?.scrollTo({ top: 0 })
+    if (switching || returning) void tick().then(() => article?.scrollTo({top: returning ? lastResearchScroll : scroll}))
+    else article?.scrollTo({ top: 0 })
     if (dialog?.open) dialog.close()
   }
   function move(amount: number, onlyChanges = false) {
+    if (!onlyChanges && selected.includes(':')) return
     if (onlyChanges) {
-      const places = [...changesByPath.keys()]
-      const current = changeCursor ? places.indexOf(changeCursor) : places.findIndex(path => changesByPath.get(path)?.some(change => change.objects.includes(selected)))
+      const topics = (model?.knowledge_changes ?? []).map(change => ({ id: changeNode(change), open: () => openChange(change) }))
+      const files = [...changesByPath].filter(([, changes]) => !changes.some(change => change.objects.length))
+        .map(([path]) => ({ id: 'file:' + path, open: () => selectChange(path) }))
+      const places = [...topics, ...files]
+      const current = places.findIndex(place => place.id === (changeCursor || selected))
       const next = places[current < 0 && amount < 0 ? places.length - 1 : current + amount]
-      if (next) { changeCursor = next; selectChange(next) }
+      if (next) { changeCursor = next.id; next.open() }
       return
     }
     changeCursor = ''
@@ -132,18 +150,10 @@
     void tick().then(() => document.querySelector('.knowledge-directory [aria-current="page"]')?.scrollIntoView({ block: 'nearest' }))
   }
   function toggle(id: string) { expanded[id] = !expanded[id] }
-  function pathDiff(path: string, item: Extract<Item, { type: 'file' }>, field: Field) {
-    const matches = otherObject?.fields.flatMap(function flatten(value): Field[] {
-      return [value, ...value.items.flatMap(i => i.type === 'record' ? i.fields.flatMap(flatten) : [])]
-    }).filter(value => value.name === field.name && value.kind === field.kind)
-      .flatMap(value => value.items).filter((other): other is Extract<Item, { type: 'file' }> =>
-        other.type === 'file' && other.path === item.path) ?? []
-    const exact = matches.filter(other => other.selector === item.selector)
-    const counterpart = exact.length === 1 ? exact[0] : matches.length === 1 ? matches[0] : undefined
-    const alternate = counterpart?.range
-    const target = side === 'target' ? item.range : alternate
-    const base = side === 'base' ? item.range : alternate
-    void showDiff(path, target, base, true)
+  function pathDiff(item: Extract<Item, { type: 'file' }>, other: Item | undefined) {
+    const alternate = other?.type === 'file' && other.path === item.path ? other.range : undefined
+    void showDiff(item.path, side === 'target' ? item.range : alternate,
+      side === 'base' ? item.range : alternate, true)
   }
   async function show(value: NonNullable<typeof panel>) {
     if (dialog?.open && panel) backStack.push({ panel: $state.snapshot(panel), scroll: content?.scrollTop ?? 0 })
@@ -166,7 +176,7 @@
     const request = ++requestId
     await show({ type: 'diff', path, range, oldRange, scoped, text: '正在读取差异…' })
     try {
-      const patch = await diff(view, path ?? null)
+      const patch = await diff(path ?? null)
       if (request === requestId && panel?.type === 'diff') panel.text = patch || '此范围没有可展示的差异。'
     } catch (reason) { if (request === requestId && panel?.type === 'diff') panel.text = String(reason) }
   }
@@ -176,7 +186,7 @@
     const key = view?.mdx?.[path]?.[side]
     const fingerprint = side === 'base' ? model?.base_fingerprint : model?.fingerprint
     if (!key || !fingerprint) return undefined
-    return view?.static_site ? `./mdx/${side}/${key}.json` : `./api/mdx-frame/${side}/${fingerprint}/${key}`
+    return `./mdx/${side}/${key}.json`
   }
   function renderDocument(path: string) {
     const resolveImage = (raw: string) => {
@@ -190,7 +200,7 @@
       ? renderChanged(current, previous, resolveImage) : render(current, resolveImage)
     const rendered = new DOMParser().parseFromString(html, 'text/html').body
     if (rendered.firstElementChild?.tagName === 'H1' &&
-      rendered.firstElementChild.textContent?.trim() === object?.title) {
+      rendered.firstElementChild.textContent?.trim() === (activeDocument?.title ?? object?.title)) {
       rendered.firstElementChild.remove()
     }
     return rendered.innerHTML
@@ -253,55 +263,66 @@
 {#if view && model}
   <header class="reader-bar">
     {#if onhome}<button onclick={onhome} aria-label="启动首页">‹ 首页</button>{/if}
-    <strong>Claristruct</strong><span class="project-name">{model.title}</span>
-    <span class="bar-spacer"></span>
-    {#if !view.static_site}
-      <form class="comparison" onsubmit={event => { event.preventDefault(); void update('compare') }}>
-        <label>基准 <input aria-label="基准版本" list="versions" bind:value={base} required /></label>
-        <label>目标 <input aria-label="目标版本" list="versions" bind:value={target} required /></label>
-        <button class="accent" disabled={pending}>比较</button>
-        <datalist id="versions"><option value="HEAD"></option><option value="auto"></option><option value="empty"></option>
-          {#each model.refs as ref}<option value={ref.id}>{ref.names || ref.subject}</option>{/each}
-        </datalist>
-      </form>
+    <button class="project-name" onclick={() => choose(workspaceNode)}>{model.title}</button>
+    <button class="version-title" onclick={() => choose('workspace:versions')} title={model.target ?? ''}>{model.target_commit?.title ?? '目标版本'}</button>
+    {#if choices.length > 1}
+      <select aria-label="比较基准" value={currentFolder} onchange={event => selectComparison(event.currentTarget.value)}>
+        {#each choices as choice}<option value={choice.path}>{choice.commit?.title ?? '空基准'}{choice.base ? ' · ' + choice.base.slice(0, 7) : ''}</option>{/each}
+      </select>
     {/if}
-  </header>
-  <div class="reading-tools">
-    <span class="versions" title={`${model.base ?? 'empty'} → ${model.target ?? model.fingerprint}`}>
-      {#if view.static_site}静态快照 {/if}<code>{model.base?.slice(0, 8) ?? '空基准'}</code> → <code>{model.target?.slice(0, 8) ?? '未知提交'}</code>
-    </span>
     <span class="bar-spacer"></span>
-    <button aria-pressed={side === 'base'} disabled={!model.base} onclick={() => choose(selected, side === 'base' ? 'target' : 'base')}>{side === 'base' ? '目标知识' : '基准知识'}</button>
-    <button onclick={() => show({ type: 'changes' })}>变更索引 · {model.changes.length}</button>
-    <button onclick={() => show({ type: 'settings' })}>工作区规范</button>
-    <button onclick={() => show({ type: 'files' })}>原始文件</button>
-    <button onclick={() => show({ type: 'help' })}>帮助</button>
-    <button onclick={() => show({ type: 'checks' })}>检查 · {workspace?.diagnostics.length ?? 0}</button>
-    {#if !view.static_site}<button onclick={() => update('inspect')} disabled={pending}>检查快照</button><button onclick={() => update('refresh')} disabled={pending}>刷新</button>{/if}
-  </div>
+    <button aria-pressed={side === 'base'} disabled={!model.base} onclick={() => choose(selected, side === 'base' ? 'target' : 'base')}>{side === 'base' ? '返回目标' : '查看基准'}</button>
+    <button onclick={() => show({ type: 'changes' })}>变更</button>
+    <button onclick={() => show({ type: 'checks' })}>{workspace?.diagnostics.some(item => item.level === 'error') ? '检查有错误' : workspace?.diagnostics.some(item => item.level === 'unknown') ? '检查未完成' : '检查'}</button>
+  </header>
   {#if error}<p class="message error" role="alert">{error}</p>{/if}
-  {#if view.changed}<p class="message" role="status">Git 引用已变化，当前仍显示原提交快照。<button onclick={() => update('refresh')}>刷新快照</button></p>{/if}
   <main class="knowledge-workspace">
     <nav class="knowledge-directory" aria-label="知识目录">
-      <h2>知识目录</h2>
       {#if workspace && !workspace.order_valid && workspace.schema}<p class="message">阅读链无效。以下按目录位置展示。</p>{/if}
       {@render navigation(branches)}
     </nav>
     <article class="knowledge-page manuscript" aria-label="知识对象" bind:this={article}>
       <div class="knowledge-sheet">
         {#if object}
-          <div class="object-location"><code>{selected}</code><button onclick={() => show({ type: 'file', path: descriptor(selected) })}>原文</button>{#if objectChanges.length}<button onclick={() => show({ type: 'changes', path: selected })}>此对象变更 · {objectChanges.length}</button>{/if}</div>
-          <h1>{object.title}</h1>
-          {@render fieldList(object.fields)}
-          {#each otherObject?.fields.filter(field => field.display && field.kind !== 'next' && !object?.fields.some(current => current.name === field.name)) ?? [] as removed}
-            <button class="field-change" onclick={() => show({ type: 'field', path: removed.name, record: [], previous: [removed] })}>{removed.label} · 此版本缺少</button>
-          {/each}
+          <header class="object-title">
+            <h1>{numbers.get(selected) ? numbers.get(selected) + ' ' : ''}{object.title}</h1>
+            <button onclick={() => show({ type: 'file', path: descriptor(selected) })}>原文</button>
+          </header>
+          {@render fieldList(object.fields, false, otherObject?.fields)}
+        {:else if selected === workspaceNode || selected === 'workspace:versions'}
+          <button onclick={() => choose(lastResearch || order[0] || '')}>返回研究知识</button>
+          {#if selected === 'workspace:versions'}
+            <h1>版本</h1>
+            {#each [{label:'目标', commit:model.target_commit}, {label:'基准', commit:model.base_commit}] as version}
+              <h2>{version.label} · {version.commit?.title ?? '空基准'}</h2>
+              {#if version.commit}
+                <p>{version.commit.author} · <time>{version.commit.time}</time></p>
+                <p><code>{version.commit.id}</code> <button onclick={() => navigator.clipboard.writeText(version.commit?.id ?? '')}>复制 SHA</button></p>
+                <pre class="commit-message">{version.commit.message}</pre>
+                {#if version.commit.tags.length}<p>标签 {version.commit.tags.join('、')}</p>{/if}
+                <p>父提交 {version.commit.parents.join('、') || '无'}</p>
+              {/if}
+            {/each}
+            <p>Claristruct {view.tool_version}</p>
+            <button onclick={() => show({type:'changes'})}>变更索引</button>
+          {:else}
+            <h1>{model.title}</h1>
+            <button onclick={() => choose('workspace:versions')}>版本</button>
+            <button onclick={() => choose(schemaNode)}>组织规范</button>
+            <button onclick={() => show({type:'files'})}>原始文件</button>
+            <button onclick={() => show({type:'help'})}>帮助</button>
+            {#each workspace?.schema?.documents ?? [] as doc}<p><button onclick={() => choose(documentNode(doc.path))}>{doc.title}</button></p>{/each}
+            {#each Object.entries(workspace?.schema?.external ?? {}) as [id, item]}<p><button onclick={() => choose(externalNode(id))}>{item.title}</button></p>{/each}
+          {/if}
         {:else if selected === schemaNode && workspace?.schema}
+          <button onclick={() => choose(workspaceNode)}>返回工作区</button>
           {@render schemaPage()}
         {:else if activeDocument}
+          <button onclick={() => choose(workspaceNode)}>返回工作区</button>
           <h1>{activeDocument.title}</h1>
           {#if source(activeDocument.path) === undefined}<p>此快照中没有可读取的文档。</p>{:else}{@render documentBody(activeDocument.path)}{/if}
         {:else if activeExternal}
+          <button onclick={() => choose(lastResearch || workspaceNode)}>返回</button>
           <h1>{activeExternal.title}</h1>
           {@render externalPage(selected.slice(9))}
         {:else}
@@ -309,7 +330,7 @@
           <p>可通过检查和原始差异查看当前可用信息。</p>
           <button onclick={() => showDiff()}>完整 Diff</button>
         {/if}
-        {#if workspace?.schema}
+        {#if workspace?.schema && !selected.includes(':')}
           <footer class="page-controls">
             <button onclick={() => move(-1)} disabled={index <= 0}>← 上一对象</button>
             <button onclick={() => move(1)} disabled={index < 0 || index >= order.length - 1}>下一对象 →</button>
@@ -331,11 +352,9 @@
   {#if panel}
     <header class="dialog-bar"><strong>
       {#if panel.type === 'changes'}变更索引
-      {:else if panel.type === 'settings'}工作区规范
       {:else if panel.type === 'checks'}完整性检查
       {:else if panel.type === 'files'}原始文件
       {:else if panel.type === 'help'}阅读帮助
-      {:else if panel.type === 'reverse'}反向关联
       {:else if panel.type === 'object' && panel.path}{workspace?.objects[panel.path]?.title ?? panel.path}
       {:else if panel.type === 'external' && panel.path}{workspace?.schema?.external[panel.path]?.title ?? panel.path}
       {:else}{panel.path ?? '完整 Diff'}{/if}
@@ -348,7 +367,6 @@
             <div class="index-file">
               <button onclick={() => openChange(change)}>{change.title}</button><small>{changeLabels[change.status]}</small>
               {#if change.fields.length}<small>{change.fields.join('、')}</small>{/if}
-              {#if change.kind === 'object'}<button onclick={() => show({ type: 'changes', path: change.key })}>关联变更</button>{/if}
             </div>
           {:else}<p>没有知识层变更。</p>{/each}
           <h2>Git 文件 · {changesByPath.size} · 差异条目 {model?.changes.length ?? 0}</h2>
@@ -376,8 +394,6 @@
             {#if changesByPath.get(path)?.some(change => change.category !== 'excluded')}<button onclick={() => showDiff(path)}>Diff</button>{/if}
           </div>
         {/each}
-      {:else if panel.type === 'settings'}
-        {@render schemaPage()}
       {:else if panel.type === 'checks'}
         <p><code>{(side === 'base' ? model?.base : model?.target)?.slice(0, 12)}</code></p>
         <h2>{workspace?.diagnostics.some(item => item.level === 'error') ? '检查发现错误' : workspace?.diagnostics.some(item => item.level === 'unknown') ? '部分检查结果未知' : workspace?.diagnostics.some(item => item.level === 'warning') ? '检查有警告' : workspace?.schema ? '已执行检查未报告异常' : '无法执行完整检查'}</h2>
@@ -407,34 +423,19 @@
       {:else if panel.type === 'mdx' && panel.path}
         {@const url = frameUrl(panel.path)}
         {#if url && view}
-          {#key url}<MdxFrame {url} packaged={view.static_site} title={panel.path} jump={0} marks={[]} onfocus={() => {}} onlink={href => nativeLink(panel?.path ?? '', href)} />{/key}
+          {#key url}<MdxFrame {url} packaged={true} title={panel.path} jump={0} marks={[]} onfocus={() => {}} onlink={href => nativeLink(panel?.path ?? '', href)} />{/key}
         {:else}
           <p>此快照暂无可用构建。用 <code>claristruct mdx --help</code> 查看授权构建命令。</p>
-          {@render sourceCode(panel.path, null, undefined, true)}
+          {@render sourceCode(panel.path, null, true)}
         {/if}
-      {:else if panel.type === 'reverse' && panel.path}
-        {#each ((panel.fileSide === 'base' ? model?.baseline_workspace : panel.fileSide === 'target' ? model?.workspace : workspace)?.references[panel.path] ?? []).filter(use => panel?.line === undefined || !use.range || (use.range.start <= panel.line && panel.line <= use.range.end)) as use}
-          <p><button onclick={() => choose(use.object, panel?.fileSide ?? side)}>{(panel.fileSide === 'base' ? model?.baseline_workspace : model?.workspace)?.objects[use.object]?.title ?? use.object}</button> · {use.field}</p>
-        {:else}<p>暂无此文件的显式知识引用。</p>{/each}
       {:else if panel.type === 'code' && panel.path}
-        {#if panel.record}{@render fieldList(panel.record.filter(field => field.kind !== 'code'), true)}{/if}
         {#if panel.range}<button onclick={() => { if (panel) panel.whole = !panel.whole }}>{panel.whole ? '回到引用范围' : '扩大到整文件'}</button>{/if}
-        {@render sourceCode(panel.path, panel.whole ? null : panel.range, undefined, true, undefined, panel.fileSide ?? side)}
+        {@render sourceCode(panel.path, panel.whole ? null : panel.range, true, undefined, panel.fileSide ?? side)}
       {:else if panel.type === 'file' && panel.path}
         {@const useSide = panel.fileSide ?? side}
         {#if model?.base}<button onclick={() => { if (panel) panel.fileSide = useSide === 'base' ? 'target' : 'base' }}>{useSide === 'base' ? '查看目标原文' : '查看基准原文'}</button>{/if}
         {#if image(panel.path, useSide)}<img src={image(panel.path, useSide)} alt={panel.path} />
-        {:else}{@render sourceCode(panel.path, null, undefined, true, undefined, useSide)}{/if}
-      {:else if panel.type === 'document-comparison' && panel.path}
-        <h2>基准文档</h2>
-        {#if source(panel.path, 'base') !== undefined}<div class="prose">{@html render(source(panel.path, 'base') ?? '')}</div>{:else}<p>基准快照缺少文档。</p>{/if}
-        <h2>目标文档</h2>
-        {#if source(panel.path, 'target') !== undefined}<div class="prose">{@html render(source(panel.path, 'target') ?? '')}</div>{:else}<p>目标快照缺少文档。</p>{/if}
-      {:else if panel.type === 'field'}
-        <h2>{side === 'target' ? '当前字段' : '基准字段'}</h2>
-        {@render fieldSummary(panel.record ?? [])}
-        <h2>{side === 'target' ? '基准字段' : '当前字段'}</h2>
-        {@render fieldSummary(panel.previous ?? [])}
+        {:else}{@render sourceCode(panel.path, null, true, undefined, useSide)}{/if}
       {:else if panel.type === 'diff'}
         {#if panel.path && files.get(panel.path) && !panel.raw}
           {@const file = files.get(panel.path)!}
@@ -460,27 +461,30 @@
   {/if}
 </dialog>
 
-{#snippet fieldList(fields: Field[], expanded = false)}
+{#snippet fieldList(fields: Field[], expanded = false, previous?: Field[], context: string[] = [])}
   {#each fields.filter(field => field.display && !['title', 'next'].includes(field.kind)) as field}
-    {@const opposite = otherObject?.fields.find(other => other.name === field.name)}
-    {@const changed = !expanded && !!model?.base && (!opposite || comparableField(opposite) !== comparableField(field))}
-    {#if changed}<button class="field-change" onclick={() => show({ type: 'field', path: field.name, record: [field], previous: opposite ? [opposite] : [] })}>{field.label} · 有变更</button>{/if}
+    {@const opposite = previous?.find(other => other.name === field.name)}
+    {#if field.kind === 'record' && field.label !== field.name && field.items.length}<h2>{field.label}</h2>{/if}
     {#each field.items as item, position}
+      {@const itemPath = [...context, field.name, String(position)]}
+      {@const matching = model?.item_comparisons?.[side]?.[selected]?.[JSON.stringify(itemPath)]}
+      {@const counterpart = matching?.counterpart == null ? undefined : opposite?.items[matching.counterpart]}
+      {#if matching && matching.status !== 'equal' && !(field.kind === 'code' && matching.status === 'modified')}
+        <small class="field-change">{matching.status === 'added' ? (side === 'target' ? '新增' : '仅在基准') : matching.status === 'modified' ? '修改' : '无法唯一匹配'}</small>
+      {/if}
       {#if item.type === 'text'}
         {#if field.label !== field.name}<h3 class="field-label">{field.label}</h3>{/if}
-        {#if field.kind === 'interface' || expanded}<button class="field-source" onclick={() => show({ type: 'file', path: descriptor(selected), line: fieldLine(source(descriptor(selected)), field.name) })}>字段原文</button>{/if}
-        <div class="prose" class:object-interface={field.kind === 'interface'}>{@html changed && opposite?.items[position]?.type === 'text' ? renderChanged(item.text, opposite.items[position].text) : render(item.text)}</div>
+        <div class="prose" class:object-interface={field.kind === 'interface'}>{@html matching?.status === 'modified' && counterpart?.type === 'text' ? renderChanged(item.text, counterpart.text) : render(item.text)}</div>
       {:else if item.type === 'object'}
         <button class="knowledge-link" onclick={() => show({ type: 'object', path: item.path })}>{workspace?.objects[item.path]?.title ?? item.path} ↗</button>
       {:else if item.type === 'external'}
         <button class="knowledge-link" onclick={() => show({ type: 'external', path: item.id })}>{workspace?.schema?.external[item.id]?.title ?? item.id} ↗</button>
       {:else if item.type === 'record'}
         <section class="knowledge-record" aria-label={field.label}>
-          {#if field.label !== field.name}<h2>{field.label}</h2>{/if}
-          {@render fieldList(item.fields, expanded)}
+          {@render fieldList(item.fields, expanded, counterpart?.type === 'record' ? counterpart.fields : undefined, itemPath)}
         </section>
       {:else if field.kind === 'code'}
-        {@render sourceCode(item.path, item.range, fields, expanded, () => pathDiff(item.path, item, field))}
+        {@render sourceCode(item.path, item.range, expanded, () => pathDiff(item, counterpart))}
       {:else if field.kind === 'interactive' || item.path.toLowerCase().endsWith('.mdx')}
         <p><button class="accent" onclick={() => show({ type: 'mdx', path: item.path })}>{field.label} · {item.path.split('/').at(-1)}</button>
           <button onclick={() => show({ type: 'file', path: item.path })}>MDX 原文</button></p>
@@ -495,21 +499,22 @@
   {/each}
 {/snippet}
 
-{#snippet sourceCode(path: string, range?: Range | null, fields?: Field[], expanded = false, compare?: () => void, useSide = side)}
+{#snippet sourceCode(path: string, range?: Range | null, expanded = false, compare?: () => void, useSide = side)}
   {@const file = files.get(path)}
   <section class="source-file knowledge-source" aria-label={path}>
     <div class="source-path">
-      <code>{path}{range ? ':' + range.start + '–' + range.end : ''}</code>
-      {#if (changesByPath.get(path) ?? []).some(change => change.category !== 'excluded')}
+      {#if expanded}<code>{path}{range ? ':' + range.start + '–' + range.end : ''}</code>
+      {:else}<button class="source-name" onclick={() => show({ type: 'code', path, range })}><code>{path}{range ? ':' + range.start + '–' + range.end : ''}</code></button>{/if}
+      {#if (changesByPath.get(path) ?? []).some(change => change.category !== 'excluded' &&
+          (!range || change.side === 'metadata' || (change.side === useSide && change.line !== null && range.start <= change.line && change.line <= range.end)))}
         <button onclick={compare ?? (() => showDiff(path))}>Diff</button>
       {/if}
-      {#if !expanded}<button onclick={() => show({ type: 'code', path, range, record: fields })}>深入阅读</button>{/if}
+      {#if !languageFor(path)}<small>纯文本</small>{/if}
+      {#if file && source(path, useSide) !== undefined}
+        <button onclick={() => navigator.clipboard.writeText(range ? code(file, range, useSide).map(row => row.fragments.map(token => token.text).join('')).join('\n') : source(path, useSide) ?? '')}>复制</button>
+      {/if}
     </div>
     {#if source(path, useSide) !== undefined && file}
-      <div class="source-path">
-        {#if !languageFor(path)}<small>纯文本</small>{/if}
-        <button onclick={() => navigator.clipboard.writeText(range ? code(file, range, useSide).map(row => row.fragments.map(token => token.text).join('')).join('\n') : source(path, useSide) ?? '')}>复制源码</button>
-      </div>
       {@render codeLines(path, code(file, range, useSide))}
     {:else}<p>{file?.identity ?? '当前快照无可显示内容。'}</p>{/if}
   </section>
@@ -521,7 +526,7 @@
       <div class="code-line" class:comparison-line={comparison} data-line={row.number} data-side={row.side} class:diff-add={row.change && row.side === 'target'} class:diff-remove={row.change && row.side === 'base'}>
         <span class="sign">{row.change ? row.side === 'target' ? '+' : '−' : ''}</span>
         {#if comparison}<span class="line-number" aria-label="基准行号">{row.side === 'base' ? row.number : row.oldNumber ?? ''}</span>{/if}
-        <button class="line-number" aria-label={'反向关联，第 ' + row.number + ' 行'} onclick={() => show({ type: 'reverse', path, line: row.number, fileSide: row.side })}>{comparison && row.side === 'base' ? '' : row.number}</button>
+        <span class="line-number">{comparison && row.side === 'base' ? '' : row.number}</span>
         <code>{#each row.fragments as token}<span class={token.kind} class:edited={token.edited}>{#if path.endsWith('.py') && !token.opaque && !token.edited}{#each token.text.split(/([A-Za-z_][A-Za-z_0-9]*)/g) as word, part}{@const definition = part % 2 ? symbol(path, word, row.side) : undefined}{#if definition}<button class="symbol" onclick={() => show({ type: 'code', path: definition.path, range: definition, fileSide: row.side })}>{word}</button>{:else}{word}{/if}{/each}{:else}{token.text}{/if}</span>{/each}</code>
       </div>
     {/each}
@@ -536,13 +541,10 @@
           {#if node.children.length}
             <button class="tree-toggle" aria-expanded={!!expanded[node.id]} aria-label={(expanded[node.id] ? '折叠 ' : '展开 ') + node.title} onclick={() => toggle(node.id)}>{expanded[node.id] ? '▾' : '▸'}</button>
           {/if}
-          {#if node.id.startsWith('branch:')}
-            <button class="tree-heading" onclick={() => toggle(node.id)}>{node.title}</button>
-          {:else}
-            <button class:current={selected === node.id} aria-current={selected === node.id ? 'page' : undefined} onclick={() => choose(node.id)}>
-              {#if changedNodes.has(node.id)}<span class="change-dot" title={changeLabels[changedNodes.get(node.id)!]} aria-hidden="true"></span>{/if}{node.title}
-            </button>
-          {/if}
+          {#if !node.children.length}<span class="tree-spacer" aria-hidden="true"></span>{/if}
+          <button class:current={selected === node.id} aria-current={selected === node.id ? 'page' : undefined} onclick={() => choose(node.id)}>
+            {node.number ? node.number + ' ' : ''}{node.title}{#if changedNodes.has(node.id)}<span class="change-dot" title={changeLabels[changedNodes.get(node.id)!]} aria-hidden="true"></span>{/if}
+          </button>
         </div>
         {#if expanded[node.id] && node.children.length}{@render navigation(node.children)}{/if}
       </li>
@@ -561,7 +563,6 @@
   <div class="source-path">
     <button onclick={() => show({ type: 'file', path })}>Markdown 原文</button>
     {#if changesByPath.has(path)}
-      <button onclick={() => show({ type: 'document-comparison', path })}>文档对照</button>
       <button onclick={() => showDiff(path)}>文档 Diff</button>
     {/if}
   </div>
@@ -599,17 +600,4 @@
       <p><button onclick={() => choose(entry.path)}>{entry.title}</button></p>
     {:else}<p>当前快照没有声明依赖此知识的对象。</p>{/each}
   {/if}
-{/snippet}
-
-{#snippet fieldSummary(fields: Field[])}
-  {#each fields as field}
-    <h3>{field.label}</h3>
-    {#each field.items as item}
-      {#if item.type === 'text'}<div class="prose">{@html render(item.text)}</div>
-      {:else if item.type === 'file'}<p><code>{item.path}{item.selector ? '#' + item.selector : ''}</code></p>
-      {:else if item.type === 'object'}<p><code>{item.path}</code></p>
-      {:else if item.type === 'external'}<p><code>{item.id}</code></p>
-      {:else}{@render fieldSummary(item.fields)}{/if}
-    {/each}
-  {:else}<p>此版本没有该字段。</p>{/each}
 {/snippet}

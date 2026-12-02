@@ -198,3 +198,15 @@ small { color:var(--muted) }
 .knowledge-directory .navigation-node button.current { background:var(--selection); color:var(--blue) }
 .knowledge-directory .navigation-node button { text-align:left }
 @media (max-width:760px) { .knowledge-directory > .navigation-tree { width:100% } }
+.reader-bar .project-name { color:var(--ink); font-weight:650; border:0; padding-inline:0 }
+.version-title { color:var(--muted); max-width:min(40vw, 32rem); text-align:left }
+.object-title { display:flex; align-items:baseline; gap:12px }
+.object-title h1 { flex:1 }
+.commit-message { white-space:pre-wrap }
+.knowledge-directory { padding-block-start:9px }
+.knowledge-sheet { padding-top:clamp(14px, 3vh, 28px) }
+.tree-spacer { flex:0 0 24px }
+.source-name { text-align:left; overflow-wrap:anywhere }
+.knowledge-record { margin-block:8px; padding:0; border:0 }
+.knowledge-source .source-path { padding-block:3px }
+.object-title h1 { margin-block-start:0 }

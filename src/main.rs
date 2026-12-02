@@ -1,4 +1,5 @@
 mod analysis;
+mod budget;
 mod distribution;
 mod evidence;
 mod frontend;
@@ -14,22 +15,20 @@ mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
-    extract::{Path as RoutePath, Request, State},
+    Router,
+    extract::Request,
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use clap::{Args, Parser, Subcommand};
 use reader::Model;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
     io::{self, Read},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 #[derive(Parser)]
@@ -138,6 +137,9 @@ enum Command {
         input: Input,
         #[arg(long)]
         json: bool,
+        /// Require an exact candidate SHA and compare policy files against a trusted base SHA.
+        #[arg(long, requires = "target")]
+        gate_base: Option<String>,
         /// Save an optional Agent work record in the project.
         #[arg(long, conflicts_with = "no_record")]
         record: bool,
@@ -166,6 +168,8 @@ enum Command {
         port: u16,
         #[arg(long, hide = true)]
         read_only: bool,
+        #[arg(long = "compare-base")]
+        compare_bases: Vec<String>,
         #[arg(long)]
         assets: Option<PathBuf>,
     },
@@ -191,6 +195,8 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         scope: String,
+        #[arg(long = "compare-base")]
+        compare_bases: Vec<String>,
         /// Copy prebuilt executable MDX output after inspecting it for publication.
         #[arg(long)]
         include_mdx: bool,
@@ -208,26 +214,34 @@ fn load_with_record(
     publishing: Option<&str>,
     include_record: bool,
 ) -> Result<(PathBuf, Model)> {
+    load_input(input, publishing, include_record, false)
+}
+
+fn load_input(
+    input: &Input,
+    publishing: Option<&str>,
+    include_record: bool,
+    maintenance: bool,
+) -> Result<(PathBuf, Model)> {
+    let working = maintenance && input.target.is_none();
     let target_ref = input.target.as_deref().unwrap_or("HEAD");
-    let committed = git::Snapshot::target(&input.project, target_ref)?;
-    let root = committed.root.clone();
+    let (root, prefix, head, target) = capture(input, working)?;
     let (baseline, base_strategy) = match input.base.as_deref() {
         Some("empty") => (None, "explicit-empty"),
         Some(reference) => (Some(reference.to_owned()), "explicit"),
         None if publishing.is_some() => (None, "publication-empty"),
-        None => match project::baseline(&root, &committed.commit)? {
-            Some(commit) => (Some(commit), "main-merge-base"),
-            None => (None, "no-main-merge-base"),
-        },
+        None if working => (head, "working-head"),
+        None => {
+            match project::baseline(&root, head.as_deref().context("Missing target commit")?)? {
+                Some(commit) => (Some(commit), "main-merge-base"),
+                None => (None, "no-main-merge-base"),
+            }
+        }
     };
     ensure!(
         publishing.is_none_or(|scope| scope == "."),
         "Select a workspace with --project; a static bundle requires --scope ."
     );
-    let prefix = workspace::location(&root, &input.project, |path| {
-        committed.entries.iter().any(|entry| entry.path == path)
-    })?;
-    let target = workspace::committed(committed, &prefix)?;
     let baseline = baseline
         .map(|reference| {
             git::Snapshot::open(&root, &reference)
@@ -243,8 +257,25 @@ fn load_with_record(
             "auto".into()
         }
     });
-    model.target_selection = target_ref.into();
+    model.target_selection = if working {
+        "working-directory"
+    } else {
+        target_ref
+    }
+    .into();
     model.base_strategy = base_strategy;
+    if publishing.is_some() {
+        model.base_commit = model
+            .base
+            .as_deref()
+            .map(|sha| git::commit_info(&root, sha))
+            .transpose()?;
+        model.target_commit = model
+            .target
+            .as_deref()
+            .map(|sha| git::commit_info(&root, sha))
+            .transpose()?;
+    }
     if let (Some(base), Some(target)) = (&model.base, &model.target) {
         model.renames = git::renames(&root, base, target)?
             .into_iter()
@@ -260,69 +291,47 @@ fn load_with_record(
             })
             .collect();
     }
-    if publishing.is_none() {
-        model.refs = project::references(&root)?;
-    }
     Ok((root, model))
 }
 
-struct App {
-    input: Input,
-    root: PathBuf,
-    token: String,
-    model: Model,
-    changed: bool,
+fn capture(
+    input: &Input,
+    working: bool,
+) -> Result<(PathBuf, String, Option<String>, project::Version)> {
+    if working {
+        let (directory, _) = git::project_location(&input.project)?;
+        let root = project::git_root(&directory)?;
+        let prefix = workspace::location(&root, &input.project, |path| {
+            project::safe_path(&root, path)
+                .ok()
+                .and_then(|path| fs::symlink_metadata(path).ok())
+                .is_some_and(|info| info.is_file())
+        })?;
+        let head = git::git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|sha| sha.trim().to_owned());
+        let version = workspace::working(&root, &prefix)?;
+        return Ok((root, prefix, head, version));
+    }
+    let reference = input.target.as_deref().unwrap_or("HEAD");
+    let committed = git::Snapshot::target(&input.project, reference)?;
+    let root = committed.root.clone();
+    let head = committed.commit.clone();
+    let prefix = workspace::location(&root, &input.project, |path| {
+        committed.entries.iter().any(|entry| entry.path == path)
+    })?;
+    let target = workspace::committed(committed, &prefix)?;
+    Ok((root, prefix, Some(head), target))
 }
-type Shared = Arc<Mutex<Option<App>>>;
+
 type ApiError = (StatusCode, String);
 
 #[derive(Serialize)]
 struct View<'a> {
-    token: &'a str,
-    repository: &'a str,
     model: &'a Model,
-    static_site: bool,
-    changed: bool,
     tool_version: &'static str,
     mdx: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
-}
-
-impl App {
-    fn open(input: Input) -> Result<Self> {
-        let (root, model) = load(&input, None)?;
-        Ok(Self {
-            input,
-            root,
-            model,
-            token: nonce()?,
-            changed: false,
-        })
-    }
-
-    fn has_changed(&self) -> Result<bool> {
-        let (_, model) = load(&self.input, None)?;
-        Ok(model.base != self.model.base
-            || model.target != self.model.target
-            || model.fingerprint != self.model.fingerprint
-            || model.work_record != self.model.work_record)
-    }
-
-    fn view(&self) -> Response {
-        Json(View {
-            token: &self.token,
-            repository: self
-                .root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Git repository"),
-            model: &self.model,
-            static_site: false,
-            mdx: mdx::available(&self.root, &self.model),
-            changed: self.changed,
-            tool_version: env!("CARGO_PKG_VERSION"),
-        })
-        .into_response()
-    }
 }
 
 fn nonce() -> Result<String> {
@@ -332,98 +341,6 @@ fn nonce() -> Result<String> {
 }
 fn error(error: impl std::fmt::Display) -> ApiError {
     (StatusCode::CONFLICT, error.to_string())
-}
-
-async fn work<T: Send + 'static>(
-    app: Shared,
-    run: impl FnOnce(&mut App) -> Result<T> + Send + 'static,
-) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        let mut app = app.lock().map_err(error)?;
-        let app = app
-            .as_mut()
-            .ok_or((StatusCode::NOT_FOUND, "No repository is open".to_owned()))?;
-        run(app).map_err(|e| error(format!("{e:#}")))
-    })
-    .await
-    .map_err(error)?
-}
-
-async fn reader_view(State(app): State<Shared>) -> Result<Response, ApiError> {
-    work(app, |app| Ok(app.view())).await
-}
-
-async fn mdx_frame(
-    State(app): State<Shared>,
-    RoutePath((side, fingerprint, key)): RoutePath<(String, String, String)>,
-) -> Result<Response, ApiError> {
-    work(app, move |app| {
-        let expected = match side.as_str() {
-            "target" => Some(app.model.fingerprint.as_str()),
-            "base" => app.model.base_fingerprint.as_deref(),
-            _ => None,
-        };
-        ensure!(expected == Some(&fingerprint), "The MDX snapshot changed");
-        let path = mdx::artifact(&app.root, &app.model, &side, &key)?;
-        Ok((
-            [(header::CONTENT_SECURITY_POLICY, mdx::FRAME_POLICY)],
-            axum::response::Html(fs::read_to_string(path)?),
-        )
-            .into_response())
-    })
-    .await
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum Action {
-    Inspect,
-    Refresh,
-    Compare { base: String, target: String },
-    Diff { path: Option<String> },
-}
-
-async fn reader_action(
-    State(app): State<Shared>,
-    RoutePath(token): RoutePath<String>,
-    Json(action): Json<Action>,
-) -> Result<Response, ApiError> {
-    work(app, move |app| {
-        ensure!(token == app.token, "Comparison changed. Reload the page");
-        match action {
-            Action::Inspect => app.changed = app.has_changed()?,
-            Action::Refresh => *app = App::open(app.input.clone())?,
-            Action::Compare { base, target } => {
-                ensure!(
-                    base.len() <= 256
-                        && target.len() <= 256
-                        && !base.trim().is_empty()
-                        && !target.trim().is_empty(),
-                    "Enter valid comparison references"
-                );
-                let mut input = app.input.clone();
-                input.base = (base != "auto").then_some(base);
-                input.target = Some(target);
-                *app = App::open(input)?;
-            }
-            Action::Diff { path } => {
-                if let Some(path) = path.as_deref() {
-                    ensure!(
-                        app.model
-                            .files
-                            .iter()
-                            .any(|file| file.path == path && !file.excluded),
-                        "Unknown path"
-                    );
-                }
-                return Ok(
-                    Json(reader::raw_diff(&app.root, &app.model, path.as_deref())?).into_response(),
-                );
-            }
-        }
-        Ok(app.view())
-    })
-    .await
 }
 
 async fn guard(request: Request, next: Next, port: u16) -> Response {
@@ -451,13 +368,16 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
             .into_response();
     }
     let api = request.uri().path().starts_with("/api/");
-    let frame = request.uri().path().starts_with("/api/mdx-frame/");
+    let frame = request.uri().path().ends_with("/mdx/player.html");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    if !frame {
-        headers.insert(header::CONTENT_SECURITY_POLICY,"frame-src 'self'; img-src data:; default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".parse().unwrap());
-    }
+    let policy = if frame {
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'self'"
+    } else {
+        "frame-src 'self'; img-src data:; default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    };
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     headers.insert("x-dns-prefetch-control", "off".parse().unwrap());
     if api {
         headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -465,27 +385,24 @@ async fn guard(request: Request, next: Next, port: u16) -> Response {
     response
 }
 
-async fn serve(input: Input, port: u16, assets: Option<PathBuf>) -> Result<()> {
-    let app = App::open(input)?;
-    let ui = frontend::Frontend::open(assets)?;
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .with_context(|| {
-            format!("Cannot listen on port {port}. Choose another port or use --port 0")
-        })?;
+async fn serve(
+    input: Input,
+    compare_bases: Vec<String>,
+    port: u16,
+    assets: Option<PathBuf>,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let site = directory.path().join("site");
+    build(input, &site, ".", assets, true, &compare_bases)?;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
-    let routes = Router::new()
-        .route("/api/reader.json", get(reader_view))
-        .route("/api/mdx-frame/{side}/{fingerprint}/{key}", get(mdx_frame))
-        .route("/api/reader/{token}", post(reader_action))
-        .with_state(Arc::new(Mutex::new(Some(app))));
+    let routes = frontend::Frontend::Directory(site).serve(Router::new());
     println!("http://127.0.0.1:{port}/");
     axum::serve(
         listener,
-        ui.serve(routes)
-            .layer(middleware::from_fn(move |request, next| {
-                guard(request, next, port)
-            })),
+        routes.layer(middleware::from_fn(move |request, next| {
+            guard(request, next, port)
+        })),
     )
     .await?;
     Ok(())
@@ -497,6 +414,7 @@ fn build(
     scope: &str,
     assets: Option<PathBuf>,
     include_mdx: bool,
+    compare_bases: &[String],
 ) -> Result<()> {
     let (root, model) = load(&input, Some(scope))?;
     let parent = output
@@ -509,25 +427,82 @@ fn build(
         "Use a new output directory outside the input project"
     );
     let temp = tempfile::tempdir_in(parent)?;
-    frontend::Frontend::open(assets)?.copy_to(temp.path())?;
-    let index = temp.path().join("index.html");
+    let ui = frontend::Frontend::open(assets)?;
+    write_bundle(&ui, temp.path(), &root, &model, include_mdx)?;
+    let mut comparisons = vec![Comparison {
+        path: String::new(),
+        base: model.base.clone(),
+        commit: model.base_commit.clone(),
+    }];
+    if !compare_bases.is_empty() {
+        let target = model
+            .target
+            .clone()
+            .context("Build requires a target commit")?;
+        for reference in compare_bases {
+            let base = if reference == "empty" {
+                None
+            } else {
+                Some(git::resolve(&root, reference)?)
+            };
+            if comparisons.iter().any(|choice| choice.base == base) {
+                continue;
+            }
+            let mut comparison = input.clone();
+            comparison.target = Some(target.clone());
+            comparison.base = Some(base.unwrap_or_else(|| "empty".to_owned()));
+            let (_, next) = load(&comparison, Some(scope))?;
+            let folder = format!("comparison-{}", comparisons.len());
+            let directory = temp.path().join(&folder);
+            fs::create_dir(&directory)?;
+            write_bundle(&ui, &directory, &root, &next, include_mdx)?;
+            comparisons.push(Comparison {
+                path: folder,
+                base: next.base,
+                commit: next.base_commit,
+            });
+        }
+    }
+    for choice in &comparisons {
+        let directory = temp.path().join(&choice.path);
+        serde_json::to_writer(
+            fs::File::create(directory.join("api/comparisons.json"))?,
+            &comparisons,
+        )?;
+    }
+    fs::rename(temp.path(), output)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Comparison {
+    path: String,
+    base: Option<String>,
+    commit: Option<git::CommitInfo>,
+}
+
+fn write_bundle(
+    ui: &frontend::Frontend,
+    directory: &Path,
+    root: &Path,
+    model: &Model,
+    include_mdx: bool,
+) -> Result<()> {
+    ui.copy_to(directory)?;
+    let index = directory.join("index.html");
     let html = fs::read_to_string(&index)?;
     fs::write(
         index,
         html.replacen("<html", "<html data-claristruct-static", 1),
     )?;
-    fs::create_dir(temp.path().join("api"))?;
+    fs::create_dir(directory.join("api"))?;
     let artifacts = if include_mdx {
         mdx::available(&root, &model)
     } else {
         Default::default()
     };
     if !artifacts.is_empty() {
-        ensure!(
-            scope == ".",
-            "Executable MDX export requires explicit --scope . because its dependency contents cannot be restricted to a subtree"
-        );
-        let mdx_dir = temp.path().join("mdx");
+        let mdx_dir = directory.join("mdx");
         fs::create_dir(&mdx_dir)?;
         fs::write(
             mdx_dir.join("player.html"),
@@ -548,17 +523,10 @@ fn build(
     }
     let data = View {
         mdx: artifacts,
-        token: "",
-        repository: &model.title,
-        model: &model,
-        static_site: true,
-        changed: false,
+        model,
         tool_version: env!("CARGO_PKG_VERSION"),
     };
-    serde_json::to_writer(
-        fs::File::create(temp.path().join("api/reader.json"))?,
-        &data,
-    )?;
+    serde_json::to_writer(fs::File::create(directory.join("api/reader.json"))?, &data)?;
     let mut diffs = std::collections::BTreeMap::new();
     for path in model
         .changes
@@ -568,8 +536,47 @@ fn build(
     {
         diffs.insert(path, reader::text_diff(&model, Some(path)));
     }
-    serde_json::to_writer(fs::File::create(temp.path().join("api/diff.json"))?, &diffs)?;
-    fs::rename(temp.path(), output)?;
+    serde_json::to_writer(fs::File::create(directory.join("api/diff.json"))?, &diffs)?;
+    Ok(())
+}
+
+fn verify_gate(input: &Input, base: &str) -> Result<()> {
+    let candidate = input
+        .target
+        .as_deref()
+        .context("Gate requires an explicit candidate SHA")?;
+    let exact = |reference: &str| -> Result<git::Snapshot> {
+        let snapshot = git::Snapshot::target(&input.project, reference)?;
+        ensure!(
+            reference == snapshot.commit,
+            "Gate requires a full commit SHA: {reference}"
+        );
+        Ok(snapshot)
+    };
+    let before = exact(base)?;
+    let after = exact(candidate)?;
+    let policy = |snapshot: &git::Snapshot| {
+        snapshot
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.path.rsplit('/').next(),
+                    Some(
+                        ".claristructignore"
+                            | ".claristructdefer"
+                            | ".claristructheight"
+                            | "claristruct.toml"
+                    )
+                ) || entry.path.starts_with(".github/workflows/")
+            })
+            .map(|entry| (entry.path.clone(), entry.mode.clone(), entry.oid.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ensure!(
+        policy(&before) == policy(&after),
+        "Candidate changes trusted rules, ignore, deferral, height exceptions or CI. A researcher must authorize the policy update separately."
+    );
     Ok(())
 }
 
@@ -686,8 +693,9 @@ async fn main() -> Result<()> {
             input,
             port,
             read_only: _,
+            compare_bases,
             assets,
-        } => serve(input, port, assets).await,
+        } => serve(input, compare_bases, port, assets).await,
         Command::Mdx {
             project,
             target,
@@ -709,7 +717,8 @@ async fn main() -> Result<()> {
             scope,
             assets,
             include_mdx,
-        } => build(input, &output, &scope, assets, include_mdx),
+            compare_bases,
+        } => build(input, &output, &scope, assets, include_mdx, &compare_bases),
         Command::Read {
             input,
             document,
@@ -721,7 +730,7 @@ async fn main() -> Result<()> {
             record,
             no_record: _,
         } => {
-            let (root, model) = load(&input, None)?;
+            let (root, model) = load_input(&input, None, true, true)?;
             let result = if let Some(path) = object.as_ref() {
                 let path = path.strip_prefix('/').unwrap_or(path);
                 let current = model
@@ -789,7 +798,7 @@ async fn main() -> Result<()> {
             } else if changes {
                 serde_json::to_value(&model.changes)?
             } else {
-                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"checks":model.workspace.checks,"diagnostics":model.diagnostics})
+                serde_json::json!({"title":model.title,"base":model.base,"target":model.target,"input":model.target_selection,"objects":model.workspace.order,"order_valid":model.workspace.order_valid,"files":model.files.iter().map(|file|&file.path).collect::<Vec<_>>(),"change_count":model.changes.len(),"checks":model.workspace.checks,"diagnostics":model.diagnostics})
             };
             if json || object.is_some() {
                 println!("{}", serde_json::to_string_pretty(&result)?);
@@ -852,25 +861,41 @@ async fn main() -> Result<()> {
         Command::Check {
             input,
             json,
+            gate_base,
             record,
             no_record: _,
         } => {
-            let (root, model) = load(&input, None)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&model.diagnostics)?);
+            if let Some(base) = gate_base {
+                verify_gate(&input, &base)?;
+            }
+            let (issues, deferred) = if record {
+                let (root, model) = load_input(&input, None, true, true)?;
+                evidence::record(&root, &model, "check", "project", None)?;
+                (model.diagnostics, model.workspace.deferred.len())
             } else {
-                for item in &model.diagnostics {
+                let (_, _, _, candidate) = capture(&input, input.target.is_none())?;
+                let (workspace, _, _) = reader::inspect(&candidate);
+                (workspace.diagnostics, workspace.deferred.len())
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&issues)?);
+            } else {
+                eprintln!(
+                    "Checking {}",
+                    input.target.as_deref().unwrap_or("working directory")
+                );
+                for item in &issues {
                     println!("{} {} · {}", item.level, item.path, item.detail);
                 }
             }
-            if record {
-                evidence::record(&root, &model, "check", "project", None)?;
+            if deferred != 0 {
+                eprintln!("{deferred} file(s) explicitly deferred");
             }
             ensure!(
-                model.diagnostics.iter().all(|item| item.level != "error"),
+                issues.iter().all(|item| item.level != "error"),
                 "Integrity checks reported errors"
             );
-            if model.diagnostics.iter().any(|item| item.level == "unknown") {
+            if issues.iter().any(|item| item.level == "unknown") {
                 eprintln!(
                     "Analysis incomplete; deterministic checks did not establish full coverage"
                 );
@@ -884,7 +909,7 @@ async fn main() -> Result<()> {
             record,
             no_record,
         } => {
-            let (root, model) = load_with_record(&input, None, false)?;
+            let (root, model) = load_input(&input, None, false, true)?;
             if submit {
                 ensure!(!no_record, "--submit requires recording");
                 let mut data = String::new();

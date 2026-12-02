@@ -122,6 +122,25 @@ pub fn project_location(path: &Path) -> Result<(PathBuf, PathBuf)> {
 
 pub const COMMIT_ONLY: &str = "Working-tree snapshots were removed. Commit changes first, then read HEAD or use --target <commit>.";
 
+pub fn resolve(root: &Path, reference: &str) -> Result<String> {
+    let commit = String::from_utf8(git(
+        root,
+        &[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{reference}^{{commit}}"),
+        ],
+    ).with_context(|| format!("Cannot resolve {reference:?} to a commit in {}. Verify the repository path and fetch the requested history", root.display()))?)?
+    .trim()
+    .to_owned();
+    ensure!(
+        (commit.len() == 40 || commit.len() == 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid commit ID from Git"
+    );
+    Ok(commit)
+}
+
 impl Snapshot {
     pub fn target(path: &Path, reference: &str) -> Result<Self> {
         ensure!(reference != "worktree", "{COMMIT_ONLY}");
@@ -156,22 +175,7 @@ impl Snapshot {
             )
             .context("Repository root is not UTF-8")?,
         );
-        let commit = String::from_utf8(git(
-            &root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ],
-        ).with_context(|| format!("Cannot resolve {reference:?} to a commit in {}. Verify the repository path and fetch the requested history", root.display()))?)?
-        .trim()
-        .to_owned();
-        ensure!(
-            (commit.len() == 40 || commit.len() == 64)
-                && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid commit ID from Git"
-        );
+        let commit = resolve(&root, reference)?;
         let tree = git(&root, &["ls-tree", "-rlzt", "--full-tree", &commit])?;
         let mut directories = HashMap::new();
         let mut entries = Vec::new();
@@ -422,4 +426,47 @@ mod tests {
                 .contains("2 MiB")
         );
     }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct CommitInfo {
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    pub author: String,
+    pub time: String,
+    pub parents: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+pub fn commit_info(root: &Path, commit: &str) -> Result<CommitInfo> {
+    let output = git(
+        root,
+        &[
+            "show",
+            "-s",
+            "--no-notes",
+            "--format=%H%x00%s%x00%an%x00%aI%x00%P%x00%B",
+            commit,
+            "--",
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&output);
+    let fields = text.splitn(6, '\0').collect::<Vec<_>>();
+    ensure!(
+        fields.len() == 6 && fields[0] == commit,
+        "Invalid commit metadata"
+    );
+    Ok(CommitInfo {
+        id: fields[0].into(),
+        title: fields[1].into(),
+        author: fields[2].into(),
+        time: fields[3].into(),
+        parents: fields[4].split_whitespace().map(str::to_owned).collect(),
+        tags: String::from_utf8_lossy(&git(root, &["tag", "--points-at", commit])?)
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        message: fields[5].trim_end_matches('\n').into(),
+    })
 }

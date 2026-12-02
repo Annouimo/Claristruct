@@ -7,4 +7,6 @@
 5. Run self-check for optional engineering questions. Queries are read-only by default. Use --record or submit reports only when authorized.
 6. Building interactive MDX executes project code with local user permissions. Ask for explicit authorization before using mdx --allow-build, installing dependencies, or sharing static output. Never infer permission from an external knowledge declaration.
 
-Knowledge commands default to HEAD and read committed snapshots. Commit changes before inspecting them, or select a commit with --target. Git 2.34 or newer is required.
+Build, Serve, and MDX default to committed HEAD. Read, Check, and Self-check can inspect local edits before committing. Git 2.34 or newer is required.
+
+For local maintenance, read, check and self-check capture the current directory when --target is omitted. Check the files again after staging if they changed. Before accepting a research candidate, check its exact SHA using a trusted binary and trusted base. See research-gate.md for review of policy changes, explicit deferrals and reading-height exceptions.

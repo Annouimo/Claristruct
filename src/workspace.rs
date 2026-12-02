@@ -12,6 +12,8 @@ use std::{
 };
 
 pub const OBJECT: &str = "knowledge.toml";
+const DEFER: &str = ".claristructdefer";
+const HEIGHT: &str = ".claristructheight";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -146,6 +148,8 @@ pub struct Workspace {
     pub references: BTreeMap<String, Vec<Use>>,
     pub dependencies: Vec<Dependency>,
     pub diagnostics: Vec<Diagnostic>,
+    pub deferred: Vec<String>,
+    pub reading_heights: BTreeMap<String, crate::budget::ReadingHeight>,
     pub checks: BTreeMap<&'static str, &'static str>,
 }
 
@@ -320,6 +324,66 @@ pub fn committed(snapshot: crate::git::Snapshot, prefix: &str) -> Result<Version
     Ok(version)
 }
 
+pub fn working(root: &Path, prefix: &str) -> Result<Version> {
+    let mut version = Version::working(root, prefix)?;
+    let Some(schema) = version
+        .files
+        .get(project::CONFIG)
+        .and_then(|file| table(file).ok())
+        .and_then(|table| table.try_into::<Schema>().ok())
+        .filter(|schema| validate_schema(&schema.fields, false).is_ok())
+    else {
+        return Ok(version);
+    };
+    let mut root_policy = Version {
+        commit: None,
+        files: BTreeMap::new(),
+    };
+    if let Some(file) = Version::disk_file(root, project::IGNORE, true)? {
+        root_policy.files.insert(project::IGNORE.into(), file);
+    }
+    let (Ok(root_scope), Ok(scope)) = (project::scope(&root_policy), project::scope(&version))
+    else {
+        return Ok(version);
+    };
+    let allowed = |path: &str| {
+        root_scope(path)
+            && scope(&format!("repo:/{path}"))
+            && relative(path, prefix).is_none()
+            && !ancestors(directory(path))
+                .filter(|parent| *parent != ".")
+                .any(|parent| root.join(parent).join(project::CONFIG).exists())
+    };
+    for doc in schema.documents {
+        let Some(path) = doc
+            .path
+            .strip_prefix("repo:/")
+            .filter(|path| document_path(path).is_ok() && allowed(path))
+        else {
+            continue;
+        };
+        let Some(mut file) =
+            Version::disk_file(root, path, true)?.filter(|file| file.text.is_some())
+        else {
+            continue;
+        };
+        file.path = doc.path.clone();
+        version.files.insert(doc.path, file);
+        for resource in doc.resources {
+            let Some(path) = resource_path(&resource).filter(|path| allowed(path)) else {
+                continue;
+            };
+            if let Some(mut file) =
+                Version::disk_file(root, path, true)?.filter(|file| file.binary.is_some())
+            {
+                file.path = resource.clone();
+                version.files.insert(resource, file);
+            }
+        }
+    }
+    Ok(version)
+}
+
 fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(parent, _)| parent)
 }
@@ -359,7 +423,8 @@ fn owner<'a>(objects: &'a BTreeSet<String>, directory: &str) -> Option<&'a Strin
 }
 
 fn metadata(path: &str) -> bool {
-    matches!(path, project::CONFIG | project::IGNORE) || path.rsplit('/').next() == Some(OBJECT)
+    matches!(path, project::CONFIG | project::IGNORE | DEFER | HEIGHT)
+        || path.rsplit('/').next() == Some(OBJECT)
 }
 
 fn regular(file: Option<&File>) -> Option<&File> {
@@ -1082,6 +1147,83 @@ pub fn inspect(
             }
         }
     }
+    let mut deferred = BTreeSet::new();
+    if let Some(file) = version.files.get(DEFER) {
+        match regular(Some(file)).and_then(|file| file.text.as_deref()) {
+            Some(text) => {
+                for (line, path) in text
+                    .lines()
+                    .enumerate()
+                    .map(|(line, path)| (line + 1, path.trim()))
+                    .filter(|(_, path)| !path.is_empty() && !path.starts_with('#'))
+                {
+                    if !declared_path(path)
+                        || path.contains(['*', '[', ']', '?'])
+                        || metadata(path)
+                        || in_nested(path)
+                        || ignored(path)
+                        || regular(version.files.get(path)).is_none()
+                        || !deferred.insert(path.to_owned())
+                    {
+                        workspace.diagnostics.push(
+                            warning(
+                                "error",
+                                DEFER,
+                                format!(
+                                    "Invalid, missing, duplicate or ignored deferred file: {path}"
+                                ),
+                            )
+                            .at("file_coverage", Some(line)),
+                        );
+                    }
+                }
+            }
+            None => workspace.diagnostics.push(
+                warning("error", DEFER, "Deferral list must be a regular UTF-8 file")
+                    .at("file_coverage", None),
+            ),
+        }
+    }
+    workspace.deferred = deferred.iter().cloned().collect();
+    let mut exemptions = BTreeMap::new();
+    if let Some(file) = version.files.get(HEIGHT) {
+        match table(file).and_then(|table| {
+            table
+                .try_into::<BTreeMap<String, String>>()
+                .map_err(Into::into)
+        }) {
+            Ok(reasons) => {
+                for (key, reason) in reasons {
+                    if reason.trim().is_empty() || !workspace.objects.contains_key(&key) {
+                        workspace.diagnostics.push(
+                            warning(
+                                "error",
+                                HEIGHT,
+                                format!("Unknown object or missing exception rationale: {key}"),
+                            )
+                            .at("reading_height", None),
+                        );
+                    } else {
+                        exemptions.insert(key, reason);
+                    }
+                }
+            }
+            Err(error) => workspace
+                .diagnostics
+                .push(warning("error", HEIGHT, error.to_string()).at("reading_height", None)),
+        }
+    }
+    for object in workspace.objects.values() {
+        let (height, issue) = crate::budget::inspect(
+            object,
+            version,
+            exemptions.get(&object.path).map(String::as_str),
+        );
+        workspace
+            .reading_heights
+            .insert(object.path.clone(), height);
+        workspace.diagnostics.extend(issue);
+    }
     for path in version
         .files
         .keys()
@@ -1107,6 +1249,8 @@ pub fn inspect(
             "direct"
         } else if reached.contains_key(path) {
             "indirect"
+        } else if deferred.contains(path) {
+            "deferred"
         } else {
             workspace.diagnostics.push(
                 warning(
@@ -1129,6 +1273,9 @@ pub fn inspect(
     }
     for (path, required) in required_lines {
         let ranges = by_code.get(&path);
+        if ranges.is_none() && deferred.contains(&path) {
+            continue;
+        }
         let uncovered = required
             .into_iter()
             .filter(|line| {
@@ -1231,6 +1378,7 @@ pub fn inspect(
         ("structure", true),
         ("reading_chain", !workspace.objects.is_empty()),
         ("file_coverage", true),
+        ("reading_height", !workspace.objects.is_empty()),
         ("code_coverage", !python_paths.is_empty()),
         (
             "dependency",
@@ -1486,7 +1634,9 @@ fields = [
                 .any(|dep| dep.status == "declared" && dep.owner.as_deref() == Some("b"))
         );
         assert!(
-            ws.diagnostics.is_empty(),
+            ws.diagnostics
+                .iter()
+                .all(|item| item.category == "reading_height"),
             "{:?}",
             ws.diagnostics
                 .iter()
