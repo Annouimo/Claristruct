@@ -1,18 +1,20 @@
 # Claristruct 体验优化清单（下一轮）
 
-状态：第三轮反馈收集，尚未安排施工。2026-12-02。
+状态：第三轮迁移阻塞修复已冻结，待 Codex 实施。2026-12-02。
 真实体验入口：[1D PIC 工作区](https://propulsion.annouimo.com/)。
 
 ## 已冻结的轮次
 
 - 第一轮：[HANDOFF-OPTIMIZATION-01.md](HANDOFF-OPTIMIZATION-01.md)，[冻结清单](https://github.com/Annouimo/Claristruct/blob/1ca29c5558f7c13aa70501fd8ef7ca16abb3a7f0/OPTIMIZATION-BACKLOG.md)。实施版本 alpha.4，真实使用缺口已纳入第二轮。
-- 第二轮：[HANDOFF-OPTIMIZATION-02.md](HANDOFF-OPTIMIZATION-02.md)，[冻结清单（2.1–2.8）](https://github.com/Annouimo/Claristruct/blob/d6e21b66962792674f48456cc4dd2835e23d45a0/OPTIMIZATION-BACKLOG.md)。已安排交接，尚未确认实施或验收；以固定提交为施工范围。
+- 第二轮：[HANDOFF-OPTIMIZATION-02.md](HANDOFF-OPTIMIZATION-02.md)，[冻结清单（2.1–2.8）](https://github.com/Annouimo/Claristruct/blob/d6e21b66962792674f48456cc4dd2835e23d45a0/OPTIMIZATION-BACKLOG.md)。已发布 alpha.5；[第二轮验收报告](https://github.com/Annouimo/Claristruct/blob/v0.2.0-alpha.5/OPTIMIZATION-02-VERIFICATION.md)。
 
 ## 本轮收集原则
 
 两个讨论共同追加本文件，记录真实现象、对应版本/页面、已确认决定与候选方案，相同问题合并。前轮未实施/未验收事项先对照对应交接，避免重复维护或自动扩大施工范围。坚持核心低熵、减法优先、真实任务验收、安全边界；Build/Serve 只读提交且同源，本地 Read/Check 默认当前工作区。最新确认的设计优先于历史方案，保留可追溯的取舍。
 
-## 待收集
+## 第三轮冻结反馈
+
+最终实施依据：[HANDOFF-OPTIMIZATION-03.md](HANDOFF-OPTIMIZATION-03.md)。以下保留原始问题与复现；最终决定为暂缓完整计算并在完整覆盖后强制清理、门禁允许收缩、Python 规则独立 Rust 模块、AI 保留语义自由。以交接文档覆盖以下初步候选建议。
 
 ### 3.1 Alpha.5 文件级暂缓及类源码范围覆盖的实际缺口（迁移阻塞）
 
