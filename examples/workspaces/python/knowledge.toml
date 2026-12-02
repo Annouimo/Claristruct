@@ -1,0 +1,3 @@
+name = "自由漂移"
+contract = "在无外力条件下，粒子保持速度，位置随时间线性变化。"
+uses = ["external:classical_mechanics"]

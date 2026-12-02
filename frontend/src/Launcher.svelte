@@ -1,124 +1,63 @@
 <script lang="ts">
-  type Home = { token: string; project: string | null; recent: string[]; warning: string | null; picker: boolean }
-  type Check = { item: string; level: string; detail: string; remedy: string }
-  type Plan = { state: string; changes: { file: string; before: string | null; after: string }[]; approval: string }
-  let { state: home, onupdate, onread }: { state: Home; onupdate: (state: Home) => void; onread: () => void } = $props()
+  import { onMount } from 'svelte'
+  type Home = { token: string; recent: string[]; picker: boolean }
+  type Reference = { id: string; subject: string; names: string }
+  let home = $state<Home>()
   let path = $state('')
+  let target = $state('HEAD')
+  let bases = $state('')
+  let refs = $state<Reference[]>([])
   let busy = $state(false)
   let issue = $state('')
-  let status = $state('')
-  let report = $state<Check[]>()
-  let preview = $state<Plan>()
-  let operation = $state('init')
-  let agent = $state(false)
-  let previewAgent = $state(false)
-  let guide = $state('')
-  let closed = $state(false)
-
-  async function request<T>(action: Record<string, unknown>, apply: (result: T) => void) {
-    if (busy) return
+  onMount(() => {
+    void fetch('./api/launcher.json').then(response => {
+      if (!response.ok) throw new Error('无法打开本地首页')
+      return response.json()
+    }).then(result => home = result).catch(error => issue = String(error))
+  })
+  async function request<T>(action: Record<string, unknown>, accept: (result: T) => void) {
+    if (!home || busy) return
     busy = true
     issue = ''
-    status = ''
     try {
       const response = await fetch('./api/launcher/' + home.token, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(action),
       })
       if (!response.ok) throw new Error(await response.text())
-      apply(await response.json())
-    } catch (error) { issue = (error as Error).message }
+      accept(await response.json())
+    } catch (error) { issue = String(error) }
     finally { busy = false }
   }
-  function select(value: string) {
-    void request<Home>({ action: 'select', path: value }, home => {
-      onupdate(home)
-      preview = undefined
-      if (!home.warning) onread()
-    })
-  }
-  function plan(value: string) {
-    preview = undefined
-    operation = value
-    previewAgent = agent
-    void request<Plan>({ action: 'plan', operation: value, agent: previewAgent }, result => { preview = result })
-  }
-  async function copy() {
-    if (!report) return
-    try { await navigator.clipboard.writeText(JSON.stringify(report, null, 2)); status = '已复制诊断报告' }
-    catch { issue = '剪贴板不可用，请下载报告。' }
-  }
-  function download() {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(report,null,2)], { type: 'application/json' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = 'claristruct-doctor.json'
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url),1000)
+  function references() {
+    if (path.trim()) void request<Reference[]>({ action:'references', path:path.trim() }, result => refs = result)
   }
 </script>
 
 <main class="launcher">
-  <header class="launch-head"><h1>Claristruct</h1>
-    {#if !closed}<button disabled={busy} onclick={() => {
-      if (window.confirm('退出 Claristruct 本地服务？')) void request({ action: 'exit' }, () => { closed = true })
-    }}>退出服务</button>{/if}
-  </header>
-  {#if closed}<p role="status">服务已退出，可关闭此页。</p>
-  {:else}
-    {#if issue}<p role="alert" class="failure">{issue}</p>{/if}
-    {#if home.warning}<p class="failure">{home.warning}</p>{/if}
-    {#if status || busy}<p role="status">{busy ? '处理中…' : status}</p>{/if}
-    <form class="repo-form" onsubmit={event => { event.preventDefault(); select(path.trim()) }}>
-      <label for="repo">仓库路径</label>
-      <input id="repo" bind:value={path} placeholder="输入绝对路径">
-      <button disabled={busy || !path.trim()}>打开仓库</button>
-      {#if home.picker}<button type="button" disabled={busy} onclick={() => request<{path:string|null}>({action:'pick'}, value => { if (value.path) path=value.path })}>选择目录</button>{/if}
-    </form>
-    {#if home.project}
-      <section><h2>当前工程</h2><p><code>{home.project}</code></p>
-        <button onclick={onread}>返回阅读</button>
-        <label><input type="checkbox" bind:checked={agent}> 初始化时接入 AI 工作流</label>
-        <button disabled={busy} onclick={() => plan('init')}>初始化预览</button>
-        <button disabled={busy} onclick={() => plan('status')}>接入状态</button>
-        <button disabled={busy} onclick={() => plan('update')}>更新接入</button>
-        <button disabled={busy} onclick={() => plan('remove')}>解除接入</button>
-        {#if preview}
-          <p>AI 接入状态 <code>{preview.state}</code></p>
-          {#each preview.changes as change (change.file)}
-            <details open><summary>{change.file}</summary><pre>{change.after}</pre></details>
-          {/each}
-          {#if preview.changes.length}
-            <button disabled={busy} onclick={() => request({action:'apply',operation,agent:previewAgent,approval:preview!.approval}, () => { preview=undefined; status='已应用预览中的文件变更' })}>确认写入预览</button>
-          {/if}
-        {/if}
-      </section>
-    {/if}
-    {#if home.recent.length}
-      <section><h2>最近打开</h2><ul>{#each home.recent as recent (recent)}
-        <li><button disabled={busy} onclick={() => select(recent)}>{recent}</button>
-        <button disabled={busy} onclick={() => request<Home>({action:'forget',path:recent},onupdate)}>移除记录</button></li>
-      {/each}</ul></section>
-    {/if}
-    <section><h2>环境与帮助</h2>
-      <button disabled={busy} onclick={() => request<Check[]>({action:'doctor',project:!!home.project}, value => report=value)}>运行诊断</button>
-      <button disabled={busy} onclick={() => request<{text:string}>({action:'guide',agent:false}, value => guide=value.text)}>用户指南</button>
-      <button disabled={busy} onclick={() => request<{text:string}>({action:'guide',agent:true}, value => guide=value.text)}>AI 指南</button>
-      {#if report}
-        <ul>{#each report as check}<li><b>{check.item}</b> · {check.level} · {check.detail} {check.remedy}</li>{/each}</ul>
-        <button onclick={copy}>复制脱敏报告</button>
-        <button onclick={download}>下载报告</button>
-      {/if}
-      {#if guide}<pre>{guide}</pre>{/if}
+  <header class="launch-head"><h1>Claristruct</h1></header>
+  {#if issue}<p role="alert" class="failure">{issue}</p>{/if}
+  <form class="repo-form" onsubmit={event => {
+    event.preventDefault()
+    void request<{url:string}>({action:'build', path:path.trim(), target:target.trim() || 'HEAD',
+      bases:bases.split(/[\n,]/).map(value => value.trim()).filter(Boolean)}, result => location.assign(result.url))
+  }}>
+    <label for="repo">工作区路径</label>
+    <input id="repo" bind:value={path} required oninput={() => refs = []} />
+    {#if home?.picker}<button type="button" onclick={() => request<{path:string|null}>({action:'pick'}, result => { if (result.path) path = result.path })}>选择目录</button>{/if}
+    <label for="target">目标版本</label>
+    <input id="target" bind:value={target} list="refs" required />
+    <label for="bases">比较基准（以逗号分隔）</label>
+    <input id="bases" bind:value={bases} list="refs" placeholder="留空时与空树比较" />
+    <datalist id="refs">
+      <option value="HEAD"></option><option value="empty"></option>
+      {#each refs as ref}<option value={ref.id}>{ref.subject} {ref.names}</option>{/each}
+    </datalist>
+    <button type="button" disabled={!home || busy || !path.trim()} onclick={references}>查询提交</button>
+    <button class="accent" disabled={!home || busy || !path.trim()}>{busy ? '处理中…' : '构建并阅读'}</button>
+  </form>
+  {#if home?.recent.length}
+    <section><h2>最近工作区</h2>
+      {#each home.recent as recent}<p><button onclick={() => { path = recent; references() }}>{recent}</button></p>{/each}
     </section>
   {/if}
 </main>
-
-<style>
-  .launcher { max-width: 58rem; width:100%; margin:0 auto; padding:2rem 1.25rem 4rem; }
-  .launch-head { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #dce2e7; }
-  .repo-form { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin-top:1.25rem; }
-  .repo-form input { flex:1; min-width:10rem; padding:.45rem; }
-  section { margin-top:1.4rem; }
-  li { overflow-wrap:anywhere; margin:.35rem 0; }
-  pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.85rem; }
-</style>

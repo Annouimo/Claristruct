@@ -34,7 +34,6 @@ pub fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .args([
             "--no-replace-objects",
-            "--no-lazy-fetch",
             "--literal-pathspecs",
             "-c",
             "core.fsmonitor=false",
@@ -42,13 +41,15 @@ pub fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
         ])
         .arg(path)
         .args(args)
+        // Also blocks implicit promisor fetches on Git versions before 2.45.
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .output()
-        .context("Cannot start Git. Install Git 2.45 or newer and check PATH")?;
+        .context("Cannot start Git. Install Git 2.34 or newer and check PATH")?;
     ensure!(
         output.status.success(),
         "git {} failed: {}",
@@ -58,8 +59,6 @@ pub fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Git detects renames between committed trees. Working snapshots retain their
-/// actual removed and added paths without guessing a rename.
 pub fn renames(root: &Path, base: &str, target: &str) -> Result<Vec<(String, String)>> {
     let output = git(
         root,
@@ -94,8 +93,67 @@ pub fn renames(root: &Path, base: &str, target: &str) -> Result<Vec<(String, Str
     Ok(result)
 }
 
+/// Find an existing directory for Git while retaining a historical path that
+/// might no longer exist in the checkout.
+pub fn project_location(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let absolute = std::path::absolute(path)?;
+    let requested = if absolute
+        .file_name()
+        .is_some_and(|name| name == crate::project::CONFIG)
+    {
+        absolute.parent().context("Missing project directory")?
+    } else {
+        &absolute
+    };
+    let existing = requested
+        .ancestors()
+        .find(|part| part.is_dir())
+        .context("No accessible project directory")?;
+    let suffix = requested.strip_prefix(existing)?;
+    ensure!(
+        suffix
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "Invalid historical project path"
+    );
+    let existing = existing.canonicalize()?;
+    Ok((existing.clone(), existing.join(suffix)))
+}
+
+pub const COMMIT_ONLY: &str = "Working-tree snapshots were removed. Commit changes first, then read HEAD or use --target <commit>.";
+
+pub fn resolve(root: &Path, reference: &str) -> Result<String> {
+    let commit = String::from_utf8(git(
+        root,
+        &[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{reference}^{{commit}}"),
+        ],
+    ).with_context(|| format!("Cannot resolve {reference:?} to a commit in {}. Verify the repository path and fetch the requested history", root.display()))?)?
+    .trim()
+    .to_owned();
+    ensure!(
+        (commit.len() == 40 || commit.len() == 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid commit ID from Git"
+    );
+    Ok(commit)
+}
+
 impl Snapshot {
+    pub fn target(path: &Path, reference: &str) -> Result<Self> {
+        ensure!(reference != "worktree", "{COMMIT_ONLY}");
+        ensure!(
+            reference != "empty",
+            "empty is only valid for --base; select a target commit"
+        );
+        Self::open(path, reference)
+    }
+
     pub fn open(path: &Path, reference: &str) -> Result<Self> {
+        let (directory, _) = project_location(path)?;
+        let path = directory.as_path();
         let root_bytes = git(
             path,
             &["rev-parse", "--show-toplevel", "--path-format=absolute"],
@@ -117,22 +175,7 @@ impl Snapshot {
             )
             .context("Repository root is not UTF-8")?,
         );
-        let commit = String::from_utf8(git(
-            &root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ],
-        ).with_context(|| format!("Cannot resolve {reference:?} to a commit in {}. Verify the repository path and fetch the requested history", root.display()))?)?
-        .trim()
-        .to_owned();
-        ensure!(
-            (commit.len() == 40 || commit.len() == 64)
-                && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid commit ID from Git"
-        );
+        let commit = resolve(&root, reference)?;
         let tree = git(&root, &["ls-tree", "-rlzt", "--full-tree", &commit])?;
         let mut directories = HashMap::new();
         let mut entries = Vec::new();
@@ -194,9 +237,9 @@ impl Snapshot {
             matches!(entry.kind, "file" | "symlink"),
             "Entry has no readable blob"
         );
-        let size = entry
-            .size
-            .context("Git blob is missing or has an unknown size")?;
+        let size = entry.size.context(
+            "Git blob is missing or has an unknown size; obtain the complete objects separately",
+        )?;
         ensure!(size <= MAX_BLOB, "Blob exceeds the 2 MiB reading limit");
         let bytes = git(&self.root, &["cat-file", "blob", &entry.oid])?;
         ensure!(bytes.len() == size, "Unexpected Git blob size");
@@ -267,6 +310,71 @@ mod tests {
         assert_eq!(first.read(source).unwrap(), "x = '粒'\r\n".as_bytes());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn blocks_transport_for_missing_promisor_blob() {
+        let server = fixture();
+        let local = tempfile::tempdir().unwrap();
+        let probe = local.path().join("transport-probe");
+        let clone = local.path().join("clone");
+        let root = server.path();
+        fs::write(root.join("article.md"), "committed blob").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-qm", "Content"]).unwrap();
+        git(root, &["config", "uploadpack.allowFilter", "true"]).unwrap();
+        let url = format!("file://{}", root.display());
+        assert!(
+            Command::new("git")
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "-q", "--no-checkout", "--filter=blob:none", &url])
+                .arg(&clone)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:article.md"]).unwrap()).unwrap();
+        let oid = oid.trim();
+        git(
+            &clone,
+            &["config", "remote.origin.url", "ssh://trap.invalid/repo"],
+        )
+        .unwrap();
+        git(
+            &clone,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch {}", probe.display()),
+            ],
+        )
+        .unwrap();
+        let error = git(&clone, &["cat-file", "blob", oid]).unwrap_err();
+        assert!(
+            error.to_string().contains("transport 'ssh' not allowed"),
+            "{error:#}"
+        );
+        assert!(!probe.exists(), "Git invoked a transport helper");
+        assert!(
+            Snapshot::open(&clone, "HEAD")
+                .and_then(crate::project::Version::committed)
+                .is_err()
+        );
+        git(&clone, &["config", "remote.origin.url", &url]).unwrap();
+        let fetched = Command::new("git")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .arg("-C")
+            .arg(&clone)
+            .args(["cat-file", "blob", oid])
+            .output()
+            .unwrap();
+        assert!(
+            fetched.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fetched.stderr)
+        );
+        assert_eq!(fetched.stdout, b"committed blob");
+    }
+
     #[test]
     fn rejects_nongit_unborn_invalid_and_option_like_refs() {
         let plain = tempfile::tempdir().unwrap();
@@ -318,4 +426,47 @@ mod tests {
                 .contains("2 MiB")
         );
     }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct CommitInfo {
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    pub author: String,
+    pub time: String,
+    pub parents: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+pub fn commit_info(root: &Path, commit: &str) -> Result<CommitInfo> {
+    let output = git(
+        root,
+        &[
+            "show",
+            "-s",
+            "--no-notes",
+            "--format=%H%x00%s%x00%an%x00%aI%x00%P%x00%B",
+            commit,
+            "--",
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&output);
+    let fields = text.splitn(6, '\0').collect::<Vec<_>>();
+    ensure!(
+        fields.len() == 6 && fields[0] == commit,
+        "Invalid commit metadata"
+    );
+    Ok(CommitInfo {
+        id: fields[0].into(),
+        title: fields[1].into(),
+        author: fields[2].into(),
+        time: fields[3].into(),
+        parents: fields[4].split_whitespace().map(str::to_owned).collect(),
+        tags: String::from_utf8_lossy(&git(root, &["tag", "--points-at", commit])?)
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        message: fields[5].trim_end_matches('\n').into(),
+    })
 }

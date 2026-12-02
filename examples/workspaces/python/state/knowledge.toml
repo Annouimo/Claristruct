@@ -1,0 +1,6 @@
+name = "粒子状态"
+contract = "状态保存当前的一维位置和速度。"
+
+[[evidence]]
+claim = "位置和速度用同一个状态对象传递。"
+implementation = ["model.py#symbol:Particle"]

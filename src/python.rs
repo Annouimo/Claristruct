@@ -43,6 +43,7 @@ pub struct Import {
     pub statement: String,
     pub span: Span,
     pub targets: Vec<Target>,
+    pub requests: Vec<(String, Option<String>)>,
 }
 
 #[derive(Serialize)]
@@ -177,7 +178,7 @@ pub fn extract(
                 let module = node
                     .child_by_field_name("module_name")
                     .map(|m| text(m, source));
-                let targets = node
+                let requests = node
                     .children_by_field_name("name", &mut node.walk())
                     .filter_map(|name| {
                         let name = name.child_by_field_name("name").unwrap_or(name);
@@ -185,16 +186,21 @@ pub fn extract(
                             return None;
                         }
                         let name = text(name, source);
-                        match module {
-                            Some(module) => resolve(module, Some(name)),
-                            None => resolve(name, None),
-                        }
+                        Some(match module {
+                            Some(module) => (module.to_owned(), Some(name.to_owned())),
+                            None => (name.to_owned(), None),
+                        })
                     })
+                    .collect::<Vec<_>>();
+                let targets = requests
+                    .iter()
+                    .filter_map(|(module, name)| resolve(module, name.as_deref()))
                     .collect();
                 structure.imports.push(Import {
                     statement: text(node, source).to_owned(),
                     span: node.into(),
                     targets,
+                    requests,
                 });
             }
             "call" => structure.calls.push(Call {

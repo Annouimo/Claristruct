@@ -13,12 +13,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
+          ${{ fromJSON(
+            (startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-alpha')) &&
+            '[{"runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl"}]' ||
+            '[{"runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl"},{"runner":"macos-15","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
+          ) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +34,9 @@ jobs:
       - run: npm run build --prefix frontend
       - run: cargo test --locked --features embedded-ui --target ${{ matrix.target }}
       - run: cargo build --locked --release --features embedded-ui --target ${{ matrix.target }}
+      - name: Verify committed snapshot reading
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-committed-snapshots.py target/${{ matrix.target }}/release/claristruct
       - name: Package and smoke test
         shell: python
         env:

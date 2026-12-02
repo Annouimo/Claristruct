@@ -1,6 +1,6 @@
 [package]
 name = "claristruct"
-version = "0.1.0"
+version = "0.2.0-alpha.7.repository-reader"
 edition = "2024"
 publish = false
 
@@ -27,6 +27,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tower-http = { version = "0.6", features = ["fs"] }
 tree-sitter = "0.26"
 tree-sitter-python = "0.25"
+markdown = "1"
+tree-sitter-javascript = "0.25"
+base64 = "0.23"
 
 [features]
 embedded-ui = []

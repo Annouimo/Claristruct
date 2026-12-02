@@ -1,543 +1,344 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { codeRows } from './codelines'
-  import { diff, load, render, renderChanged, referencePath, submit, tree, type Folder, type Annotation, type Change, type File, type Focus, type Range, type View } from './reader'
+  import RepositoryPane, { type Entry } from './RepositoryPane.svelte'
+  import { comparisons, load, loadFile, tree, type CatalogFile, type Comparison, type FilePayload, type Folder, type Side, type View } from './reader'
 
   let { onhome }: { onhome?: () => void } = $props()
+  type Tab = { id:number; entry:Entry; pinned?:Side }
+  type Pane = { id:number; active:number; tabs:Tab[] }
   let view = $state.raw<View>()
-  let active = $state<number | undefined>()
-  let exploration = $state<Range & { side?: 'base'; name?: string }>()
-  let error = $state('')
-  let pending = $state(false)
-  let base = $state('auto')
-  let target = $state('worktree')
-  let showOriginal = $state(false)
-  let fullFiles = $state(false)
-  let allNotes = $state(false)
-  let overview = $state(false)
-  let narrowPane = $state<'reader' | 'source'>('reader')
-  let share = $state('')
-  let notice = $state('')
-  let diffText = $state<string>()
-  let diffTitle = $state('')
-  let requestId = 0
-  let sourceOffset = 0
-  let split = $state(49)
-  let reader = $state<HTMLElement>()
-  let source = $state<HTMLElement>()
-  let workspace = $state<HTMLElement>()
+  let choices = $state<Comparison[]>([])
+  let root = $state('./')
+  let selectedBase = $state('')
+  let side = $state<Side>('target')
+  let pendingBase = $state(false)
+  let failure = $state('')
+  let activity = $state('')
+  let focused = $state(1)
+  let nextTab = 2
+  const panes = $state<Pane[]>([{id:1,active:1,tabs:[{id:1,entry:{kind:'folder',path:''}}]}])
+  const expanded = $state<Record<string,boolean>>({'':true})
+  let panesElement = $state<HTMLElement>()
+  let ratio = $state(50)
+  let sidebar = $state(250)
+  let explorer = $state(true)
+  let query = $state('')
+  let searching = $state(false)
+  let contentResults = $state<{path:string;line:number;text:string}[]>([])
+  let searchGeneration = 0
+  const cached = $state<Record<string,FilePayload>>({})
+  const requests = new Map<string, Promise<FilePayload>>()
+  let comparisonGeneration = 0
+  const catalog = $derived(new Map(view?.model.files.map(file => [file.path,file])))
+  const workspace = $derived(side === 'base' ? view?.model.baseline_workspace : view?.model.workspace)
+  const files = $derived((view?.model.files ?? []).filter(file => side === 'target' ? file.present_after : file.present_before))
+  const fileTree = $derived(tree(files))
+  const folderMaps = $derived.by(() => {
+    function map(node:Folder) {
+      const result = new Map<string,Folder>()
+      function walk(node:Folder) { result.set(node.path,node); node.folders.forEach(walk) }
+      walk(node)
+      return result
+    }
+    const catalog = view?.model.files ?? []
+    return {target:map(tree(catalog.filter(file => file.present_after))),base:map(tree(catalog.filter(file => file.present_before)))}
+  })
+  const current = $derived(panes.find(pane => pane.id === focused)?.tabs.find(tab => tab.id === panes.find(pane => pane.id === focused)?.active)?.entry)
+  const pathResults = $derived(query.trim() ? files.filter(file => file.path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).slice(0,50) : [])
+  const currentCommit = $derived(side === 'base' ? view?.model.base_commit : view?.model.target_commit)
+  const initialBundle = location.pathname.match(/\/comparison-\d+\/$/)?.[0].slice(1,-1) ?? ''
+  const bundleRoot = initialBundle ? '../' : './'
 
-  const model = $derived(view?.model)
-  const changes = $derived(new Map(model?.changes.map(change => [change.id, change])))
-  const files = $derived(new Map(model?.files.filter(file => !file.excluded).map(file => [file.path, file])))
-  const focus = $derived(model?.foci.find(item => item.id === active))
-  const changed = $derived(model?.foci.filter(item => item.changes.length) ?? [])
-  const documentGroups = $derived.by(() => {
-    const docs = new Map<string, Focus[]>()
-    for (const item of model?.foci ?? []) {
-      if (!item.document) continue
-      const group = docs.get(item.document) ?? []
-      group.push(item)
-      docs.set(item.document, group)
-    }
-    return [...docs.entries()]
-  })
-  const indexed = $derived.by(() => {
-    const index = new Map<string, Focus[]>()
-    for (const item of model?.foci ?? []) {
-      if (item.document) continue
-      const path = changes.get(item.changes[0])?.path ?? item.title
-      const group = index.get(path) ?? []
-      group.push(item)
-      index.set(path, group)
-    }
-    return [...index.entries()]
-  })
-  const fileStats = $derived.by(() => {
-    const stats = new Map<string, { added: number; removed: number; other: number }>()
-    for (const item of model?.changes ?? []) {
-      const stat = stats.get(item.path) ?? { added: 0, removed: 0, other: 0 }
-      if (item.side === 'target') stat.added++
-      else if (item.side === 'base') stat.removed++
-      else stat.other++
-      stats.set(item.path, stat)
-    }
-    return stats
-  })
-  const panorama = $derived(tree([...files.values()]))
-  const focusChanges = $derived(focus?.changes.map(id => changes.get(id)!).filter(Boolean) ?? [])
-  const sourcePaths = $derived(exploration ? [exploration.path] : [...new Set([
-    ...(focus?.ranges.map(range => range.path) ?? []), ...focusChanges.map(change => change.path),
-  ])].filter(path => !isDocument(path) && files.has(path)))
-  const nextIndex = $derived(changed.findIndex(item => item.id === active))
-  const refKey = $derived(view && `claristruct:position:${view.repository}:${model?.base_selection}:${model?.target_selection}`)
-
-  function isDocument(path: string) { return /\.(md|markdown)$/i.test(path) }
-  function savePosition() {
-    if (!refKey) return
-    try {
-      sessionStorage.setItem(refKey, JSON.stringify({ scroll: reader?.scrollTop ?? 0, active, split }))
-    } catch { /* Browser storage is optional. */ }
-  }
-  async function setView(next: View, retain: boolean) {
-    const previous = retain && focus ? { path: focus.document, title: focus.title, line: focus.document_range?.[0], deleted: focus.deleted } : null
-    const offset = retain ? reader?.scrollTop ?? 0 : 0
-    view = next
-    base = next.model.base_selection
-    target = next.model.target_selection
-    exploration = undefined
-    diffText = undefined
-    active = next.model.foci.find(item => previous && item.document === previous.path && item.title === previous.title
-      && item.document_range?.[0] === previous.line && item.deleted === previous.deleted)?.id ??
-      next.model.foci.find(item => !item.deleted && item.document)?.id ?? next.model.foci[0]?.id
-    await tick()
-    if (retain) {
-      if (reader) reader.scrollTop = offset
-    } else if (refKey) {
-      try {
-        const saved = JSON.parse(sessionStorage.getItem(refKey) ?? 'null')
-        if (saved) {
-          if (next.model.foci.some(item => item.id === saved.active)) active = saved.active
-          if (Number.isFinite(saved.split)) split = Math.max(28, Math.min(72, saved.split))
-          await tick()
-          if (reader) reader.scrollTop = saved.scroll
-        }
-      } catch { /* Browser storage is optional. */ }
-    }
-  }
-  onMount(() => { void load().then(next => setView(next, false)).catch(reason => error = reason.message) })
-
-  async function operation(action: 'inspect' | 'refresh' | 'compare') {
-    if (!view || pending) return
-    pending = true
-    error = ''
-    try {
-      const next = await submit(view.token, action === 'compare' ? { action, base, target } : { action })
-      if (action === 'inspect') view = next
-      else await setView(next, action === 'refresh')
-    } catch (reason) { error = String(reason) }
-    finally { pending = false }
-  }
-  async function select(item: Focus, scroll = false) {
-    active = item.id
-    sourceOffset = 0
-    exploration = undefined
-    diffText = undefined
-    share = ''
-    if (source) source.scrollTop = 0
-    await tick()
-    if (scroll) document.getElementById('focus-' + item.id)?.scrollIntoView({ block: 'start' })
-    savePosition()
-  }
-  function move(direction: number) {
-    const ordered = direction < 0 ? [...changed].reverse() : changed
-    const item = ordered.find(item => direction < 0 ? item.id < (active ?? Infinity) : item.id > (active ?? -1))
-    if (item) void select(item, true)
-  }
-  function shortcuts(event: KeyboardEvent) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented || diffText !== undefined ||
-      (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, button, a, [contenteditable]'))) return
-    if (event.key === 'j' || event.key === 'k') {
-      event.preventDefault()
-      move(event.key === 'j' ? 1 : -1)
-    }
-  }
-  function explore(range: Range & { side?: 'base'; name?: string }) {
-    if (!exploration && diffText === undefined) sourceOffset = source?.scrollTop ?? 0
-    exploration = range
-    fullFiles = false
-    diffText = undefined
-    narrowPane = 'source'
-    if (source) source.scrollTop = 0
-  }
-  function returnToSource() {
-    exploration = undefined
-    fullFiles = false
-    diffText = undefined
-    void tick().then(() => { if (source) source.scrollTop = sourceOffset })
-  }
-  function linkClick(event: MouseEvent, item: Focus) {
-    const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-reference]')
-    if (!link || !item.document) return
-    event.preventDefault()
-    const ref = referencePath(item.document, link.dataset.reference ?? '')
-    if (!ref || !files.has(ref.path)) { notice = '此引用在当前范围内不可用。'; return }
-    if (isDocument(ref.path)) {
-      const doc = documentGroups.find(([path]) => path === ref.path)?.[1].filter(block => !block.deleted)
-      const withHeading = ref.label && doc?.find(block => block.title.toLowerCase().replace(/[\s]+/g, '-') === ref.label)
-      const first = withHeading || doc?.[0]
-      if (first) void select(first, true)
-    } else {
-      const range = (item.deleted ? model?.base_labels : model?.labels)?.[ref.path + '#' + ref.label]
-      if (item.id !== active) void select(item)
-      explore({ ...(range ?? { path: ref.path, start: 1, end: Infinity }), side: item.deleted ? 'base' : undefined })
-    }
-  }
-  function matches(item: Focus, predicate: (change: Change) => boolean) {
-    return item.changes.some(id => { const item = changes.get(id); return item !== undefined && predicate(item) })
-  }
-  function annotationKey(path: string, side: string, note: Annotation) {
-    return `${path}:${side}:${note.span.line}:${note.span.end_line}`
-  }
-  const notesByFocus = $derived.by(() => {
-    const result = new Map<number, { path: string; side: 'base' | 'target'; note: Annotation; change: boolean }[]>()
-    const assigned = new Set<string>()
-    for (const item of model?.foci ?? []) {
-      const items = item.changes.flatMap(id => changes.get(id) ?? [])
-      const paths = new Set([...item.ranges.map(range => range.path), ...items.map(change => change.path)])
-      const notes = []
-      for (const path of paths) for (const side of ['base', 'target'] as const) {
-        if (item.deleted && side === 'target') continue
-        const facts = model?.source_analysis[side][path]
-        if (!facts?.complete) continue
-        for (const note of facts.annotations) {
-          if (!['comment', 'docstring'].includes(note.kind)) continue
-          const inSpan = (line: number) => note.span.line <= line && line <= note.span.end_line
-          const change = items.some(item => item.path === path && item.side === side && item.line !== null && inSpan(item.line))
-          const associated = (side === (item.deleted ? 'base' : 'target')) && item.ranges.some(range => range.path === path &&
-            ((note.owner_line !== null && range.start <= note.owner_line && note.owner_line <= range.end) ||
-              (range.start <= note.span.end_line && note.span.line <= range.end)))
-          const context = side === 'target' && (model?.context[item.id] ?? []).some(fact => fact.kind === 'local contract' &&
-            fact.range.path === path && inSpan(fact.range.start))
-          const key = annotationKey(path, side, note)
-          if ((!change && !associated && !context) || (allNotes && assigned.has(key))) continue
-          assigned.add(key)
-          notes.push({ path, side, note, change })
-        }
-      }
-      if (notes.length) result.set(item.id, notes)
-    }
-    return result
-  })
-  const displayedNotes = $derived(new Set([...notesByFocus.values()].flatMap(list => list.map(({path, side, note}) => annotationKey(path, side, note)))))
-  function rowsFor(file: File) {
-    const itemChanges = focusChanges.filter(item => item.path === file.path)
-    const oldFocus = exploration ? exploration.side === 'base' : Boolean(focus?.deleted || !file.present_after)
-    let ranges = exploration ? [exploration] : focus?.ranges.filter(range => range.path === file.path) ?? []
-    if (!exploration && !oldFocus && focus) ranges = [...ranges, ...(model?.context[focus.id] ?? [])
-      .filter(fact => fact.range.path === file.path).map(fact => fact.range)]
-    if (!exploration && !ranges.length) {
-      ranges = itemChanges.flatMap(change => {
-        const anchor = oldFocus ? change.line : change.target_anchor
-        return anchor === null ? [] : [{ path: file.path, start: Math.max(1, anchor - 2), end: anchor + 2 }]
-      })
-    }
-    const old = itemChanges.filter(item => item.side === 'base')
-    const sourceRows = { base: file.before?.split('\n'), target: file.after?.split('\n') }
-    const shown = (side: 'base' | 'target', line: number) => {
-      if (!showOriginal) {
-        const facts = model?.source_analysis[side][file.path]
-        if (facts?.complete && facts.annotations.some(note => note.span.line <= line && line <= note.span.end_line &&
-          (note.kind === 'label' || (displayedNotes.has(annotationKey(file.path, side, note)) &&
-            (note.kind === 'docstring' || sourceRows[side]?.[line - 1]?.trimStart().startsWith('#')))))) return false
-      }
-      if (fullFiles || exploration?.end === Infinity) return true
-      if (side === 'base') return old.some(change => change.line === line) ||
-        Boolean(oldFocus && ranges.some(range => range.start <= line && range.end >= line))
-      return ranges.some(range => range.start <= line && range.end >= line) ||
-        itemChanges.some(change => change.side === 'target' && change.line === line ||
-          change.side === 'base' && Math.abs((change.target_anchor ?? 0) - line) <= 2)
-    }
-    return codeRows(file, exploration ? [] : itemChanges, shown, oldFocus)
-  }
-  function symbol(path: string, name: string, side: 'base' | 'target') {
-    const definitionsByPath = side === 'base' ? model?.base_definitions : model?.definitions
-    const importsByPath = side === 'base' ? model?.base_imports : model?.imports
-    const local = definitionsByPath?.[path]?.filter(definition => definition.name === name) ?? []
-    if (local.length === 1) return local[0]
-    if (local.length > 1) return undefined
-    const candidates = importsByPath?.[path]?.[name] ?? []
-    const definitions = candidates.flatMap(candidate => definitionsByPath?.[candidate]?.filter(definition => definition.name === name) ?? [])
-    return definitions.length === 1 ? definitions[0] : undefined
-  }
-  async function showDiff(path: string | null) {
+  function restore() {
     if (!view) return
-    if (!exploration && diffText === undefined) sourceOffset = source?.scrollTop ?? 0
-    const version = ++requestId
-    diffTitle = path ?? '完整 Diff'
-    diffText = '正在读取差异…'
-    narrowPane = 'source'
+    const hash = new URLSearchParams(location.hash.slice(1))
+    side = hash.get('side') === 'base' && view.model.base ? 'base' : 'target'
+    const legacy = hash.get('object')
+    const path = hash.get('path') ?? (legacy === '.' ? '' : legacy) ?? ''
+    const kind = hash.get('kind')
+    const start = Number(hash.get('line'))
+    const end = Number(hash.get('end'))
+    open({path,kind:kind === 'file' || kind === 'diff' || kind === 'external' || kind === 'info' ? kind : 'folder',
+      reference: hash.get('ref') ?? undefined,
+      range: Number.isSafeInteger(start) && start > 0 ? {path,start,end:Number.isSafeInteger(end) && end >= start ? end : start} : undefined},false,focused,false)
+  }
+  onMount(() => {
+    selectedBase = initialBundle
+    void Promise.all([load(root),comparisons()]).then(([initial,available]) => {
+      view = initial
+      choices = available
+      restore()
+    }).catch(error => failure = String(error))
+  })
+
+  function payload(path:string) {
+    const file = catalog.get(path)
+    return file && cached[root + file.key]
+  }
+  function ensureFile(path:string) {
+    const file = catalog.get(path)
+    if (!file || !/^[0-9a-f]{64}$/.test(file.key)) return Promise.resolve(undefined)
+    const snapshot = root
+    const id = snapshot + file.key
+    if (cached[id]) return Promise.resolve(cached[id])
+    const current = requests.get(id)
+    if (current) return current
+    const task = loadFile(snapshot,file.key).then(data => {
+      cached[id] = data
+      return data
+    }).finally(() => requests.delete(id))
+    requests.set(id,task)
+    return task
+  }
+  async function contentSearch() {
+    const term = query.trim().toLocaleLowerCase()
+    const generation = ++searchGeneration
+    if (!term) return
+    searching = true
+    contentResults = []
+    let found: typeof contentResults = []
+    const candidates = [...files]
     try {
-      const result = await diff(view, path)
-      if (requestId === version && diffText !== undefined) diffText = result || '该范围没有差异。'
-    } catch (reason) { if (requestId === version && diffText !== undefined) diffText = String(reason) }
-  }
-  async function copyReference(path?: string) {
-    if (!view || !model) return
-    const ranges = exploration ? [exploration] : focus?.ranges.filter(r => !path || path === r.path) ?? []
-    const locations = ranges.map(r => `${exploration?.name ? exploration.name + ' · ' : ''}${r.path}:${r.start}${Number.isFinite(r.end) ? '–' + r.end : ''}`)
-    if (!locations.length && path) {
-      const source = focusChanges.filter(change => change.path === path && change.line !== null)
-      for (const side of ['base', 'target']) {
-        const lines = source.filter(change => change.side === side).map(change => change.line!)
-        if (lines.length) locations.push(`${path}:${Math.min(...lines)}–${Math.max(...lines)} (${side})`)
+      for (let start = 0; start < candidates.length; start += 8) {
+        if (generation !== searchGeneration) return
+        const group = await Promise.all(candidates.slice(start,start+8).map(async file => {
+          const result = await ensureFile(file.path)
+          const text = side === 'base' ? result?.file.before : result?.file.after
+          if (!text) return []
+          return text.split('\n').flatMap((line,index) => line.toLocaleLowerCase().includes(term)
+            ? [{path:file.path,line:index+1,text:line.trim().slice(0,200)}] : []).slice(0,5)
+        }))
+        if (generation !== searchGeneration) return
+        found = [...found,...group.flat()].slice(0,80)
+        contentResults = found
+        if (found.length >= 80) break
       }
-      if (!locations.length) locations.push(path)
-    }
-    if (focus?.document) locations.push(`文档 ${focus.document}:${focus.document_range?.join('–') ?? ''}${focus.deleted ? ' (base)' : ''}`)
-    const comparison = `${model.base ?? 'empty'} → ${model.target ?? 'worktree@' + model.fingerprint}`
-    share = [view.repository, comparison, ...locations].join('\n')
-    try { await navigator.clipboard.writeText(share); notice = '已复制引用'; share = '' }
-    catch { notice = '请手动复制引用'; await tick(); document.querySelector<HTMLTextAreaElement>('#reference-text')?.select() }
+    } catch (error) {
+      if (generation === searchGeneration) activity = String(error)
+    } finally { if (generation === searchGeneration) searching = false }
   }
-  function displayPath(path: string) {
-    const rename = model?.renames.find(([, to]) => to === path)
-    return rename ? `${rename[0]} → ${path}` : path
-  }
-  function resize(event: PointerEvent) {
-    if (!workspace) return
-    const handle = event.currentTarget as HTMLElement
-    handle.setPointerCapture(event.pointerId)
-    const update = (move: PointerEvent) => {
-      const area = workspace!.getBoundingClientRect()
-      split = Math.max(28, Math.min(72, (move.clientX - area.left) / area.width * 100))
-    }
-    const stop = () => {
-      handle.removeEventListener('pointermove', update)
-      savePosition()
-    }
-    handle.addEventListener('pointermove', update)
-    handle.addEventListener('lostpointercapture', stop, { once: true })
+  function stopSearch() {
+    searchGeneration++
+    searching = false
+    contentResults = []
   }
 
-  function renderPassage(item: Focus, blocks: Focus[]) {
-    const position = blocks.indexOf(item)
-    const other = item.deleted ? blocks.slice(position + 1).find(block => !block.deleted)
-      : position > 0 && blocks[position - 1].deleted ? blocks[position - 1] : undefined
-    if (!other || !item.document_range || !other.document_range || !matches(item, change => change.path === item.document)
-      || !matches(other, change => change.path === item.document)) return render(item.markdown)
-    const [old, current] = item.deleted ? [item, other] : [other, item]
-    const anchor = changes.get(old.changes[0])?.target_anchor
-    if (anchor === null || anchor === undefined || anchor < current.document_range![0] || anchor > current.document_range![1]) return render(item.markdown)
-    return renderChanged(item.markdown, other.markdown)
+  function activate(pane:Pane,tab:Tab,update = true) {
+    pane.active = tab.id
+    focused = pane.id
+    if (update) publishPosition(tab.entry,tab.pinned ?? side)
   }
+  function publishPosition(entry:Entry, snapshot = side) {
+    const hash = new URLSearchParams({kind:entry.kind,path:entry.path,side:snapshot})
+    if (entry.reference) hash.set('ref',entry.reference)
+    if (entry.range) { hash.set('line',String(entry.range.start)); hash.set('end',String(entry.range.end)) }
+    if ('#' + hash !== location.hash) history.pushState(null,'','#' + hash)
+  }
+  function open(entry:Entry,other = false,id = focused,update = true,pinned?:Side) {
+    if (other && panes.length === 1) panes.push({id:2,active:0,tabs:[]})
+    const pane = panes.find(candidate => candidate.id === (other ? id === 1 ? 2 : 1 : id)) ?? panes[0]
+    const existing = pane.tabs.find(tab => tab.entry.kind === entry.kind && tab.entry.path === entry.path && tab.pinned === pinned)
+    if (existing) {
+      if (entry.range || entry.reference) existing.entry = entry
+      activate(pane,existing,update)
+    } else {
+      const tab = {id:nextTab++,entry,pinned}
+      pane.tabs.push(tab)
+      activate(pane,tab,update)
+    }
+    let parent = entry.path
+    while (parent.includes('/')) {
+      parent = parent.slice(0,parent.lastIndexOf('/'))
+      expanded[parent] = true
+    }
+  }
+  function close(pane:Pane,id:number) {
+    const index = pane.tabs.findIndex(tab => tab.id === id)
+    pane.tabs.splice(index,1)
+    if (pane.active === id) {
+      const next = pane.tabs[Math.max(0,index-1)]
+      if (next) activate(pane,next)
+      else if (panes.length > 1) {
+        panes.splice(panes.indexOf(pane),1)
+        const other = panes[0]
+        const active = other.tabs.find(tab => tab.id === other.active)
+        if (active) activate(other,active)
+      } else open({kind:'folder',path:''},false,pane.id)
+    }
+  }
+  function split() {
+    if (panes.length === 1) {
+      if (current) open({...current},true)
+    } else {
+      const [first,second] = panes
+      const focusedEntry = current
+      for (const tab of second.tabs) {
+        if (!first.tabs.some(other => other.entry.path === tab.entry.path && other.entry.kind === tab.entry.kind)) first.tabs.push(tab)
+      }
+      panes.splice(1,1)
+      focused = first.id
+      if (focusedEntry) open(focusedEntry,false,first.id)
+    }
+  }
+  function toggleSide() {
+    if (!view?.model.base) return
+    stopSearch()
+    side = side === 'target' ? 'base' : 'target'
+    if (current) publishPosition(current)
+  }
+  async function selectBase(path:string) {
+    if (!choices.some(choice => choice.path === path)) return
+    const nextRoot = bundleRoot + (path ? path + '/' : '')
+    const generation = ++comparisonGeneration
+    pendingBase = true
+    try {
+      const next = await load(nextRoot)
+      if (generation !== comparisonGeneration) return
+      root = nextRoot
+      view = next
+      selectedBase = path
+      if (!next.model.base) side = 'target'
+      stopSearch()
+      if (current) publishPosition(current)
+    } catch (error) {
+      if (generation === comparisonGeneration) activity = String(error)
+    } finally { if (generation === comparisonGeneration) pendingBase = false }
+  }
+  async function copy(entry:Entry, current = side) {
+    if (!view) return
+    const sha = current === 'base' ? view.model.base : view.model.target
+    const path = entry.path.startsWith('repo:/') ? entry.path.slice(6) : [view.model.workspace_prefix,entry.path].filter(Boolean).join('/') || '.'
+    const value = [view.repository + '@' + sha,path,entry.reference,
+      entry.range ? 'L' + entry.range.start + '–L' + entry.range.end : undefined].filter(Boolean).join(' · ')
+    try { await navigator.clipboard.writeText(value); activity = '已复制阅读位置' }
+    catch { activity = value }
+  }
+  function resize(event:PointerEvent, kind:'side' | 'split') {
+    if (!(event.currentTarget instanceof HTMLElement)) return
+    const handle = event.currentTarget
+    handle.setPointerCapture(event.pointerId)
+    const left = panesElement?.getBoundingClientRect().left ?? 0
+    const width = panesElement?.clientWidth ?? 1
+    const move = (move:PointerEvent) => {
+      if (kind === 'side') sidebar = Math.max(168,Math.min(430,move.clientX))
+      else ratio = Math.max(24,Math.min(76,100*(move.clientX-left)/width))
+    }
+    const finish = () => {
+      handle.removeEventListener('pointermove',move)
+      handle.removeEventListener('lostpointercapture',finish)
+    }
+    handle.addEventListener('pointermove',move)
+    handle.addEventListener('lostpointercapture',finish)
+  }
+  function keys(event:KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && ['p','k'].includes(event.key.toLowerCase())) {
+      event.preventDefault()
+      explorer = true
+      void tick().then(() => document.getElementById('repository-search')?.focus())
+    }
+  }
+  const label = (entry:Entry) => entry.kind === 'info' ? '工作区' :
+    entry.kind === 'external' ? workspace?.schema?.external[entry.path]?.title ?? entry.path :
+    entry.kind === 'folder' ? workspace?.objects[entry.path || '.']?.title ?? (entry.path.split('/').at(-1) || view?.model.title || '仓库') :
+    (entry.kind === 'diff' ? '差异 · ' : '') + (entry.path.split('/').at(-1) || entry.path)
+  const changed = (file:CatalogFile) => view?.model.base && file.changed
 </script>
 
-<svelte:window onkeydown={shortcuts} />
-
-{#if view && model}
-  <header class="reader-bar">
-    {#if onhome}<button onclick={onhome} aria-label="启动首页">‹ 首页</button>{/if}
-    <strong>Claristruct</strong>
-    <span class="project-name">{model.title === 'Claristruct' ? view.repository : model.title}</span>
+<svelte:window onpopstate={restore} onhashchange={restore} onkeydown={keys}/>
+{#if failure}<p role="alert" class="message error">{failure}</p>
+{:else if !view}<p role="status" class="message">正在读取仓库目录…</p>
+{:else}
+  <header class="repository-header">
+    {#if onhome}<button onclick={onhome}>首页</button>{/if}
+    <button class="repository-identity" onclick={() => open({kind:'info',path:''})}>{view.model.title}</button>
     <span class="bar-spacer"></span>
-    {#if view.static_site}
-      <span class="stationary">静态快照 <code>{model.base?.slice(0, 8) ?? '空'} → {model.target?.slice(0, 8)}</code></span>
-    {:else}
-      <form class="comparison" onsubmit={event => { event.preventDefault(); void operation('compare') }}>
-        <label>基准 <input aria-label="基准版本" list="base-versions" bind:value={base} required /></label>
-        <span aria-hidden="true">→</span>
-        <label>目标 <input aria-label="目标版本" list="target-versions" bind:value={target} required /></label>
-        <button class="accent" disabled={pending}>比较</button>
-        <datalist id="base-versions"><option value="auto">main 合并基准</option><option value="empty">空基准</option><option value="main"></option><option value="origin/main"></option><option value="HEAD"></option>{#each model.refs as ref}<option value={ref.id}>{ref.names || ref.subject}</option>{/each}</datalist>
-        <datalist id="target-versions"><option value="worktree">当前工作区</option><option value="HEAD"></option><option value="main"></option><option value="origin/main"></option>{#each model.refs as ref}<option value={ref.id}>{ref.names || ref.subject}</option>{/each}</datalist>
-      </form>
+    <button aria-pressed={explorer} onclick={() => explorer = !explorer}>目录</button>
+    {#if choices.length > 1}
+      <select aria-label="比较基准" value={selectedBase} onchange={event => selectBase(event.currentTarget.value)}>
+        {#each choices as choice}<option value={choice.path}>{choice.commit?.title ?? '空基准'}</option>{/each}
+      </select>
     {/if}
+    {#if view.model.base}
+      <button onclick={toggleSide}>{side === 'base' ? '返回目标' : '查看基准'}</button>
+      {#if current && ['file','diff'].includes(current.kind)}<button onclick={() => open({kind:'diff',path:current?.path ?? ''})}>比较</button>
+      {:else if current?.kind === 'folder'}<button onclick={() => {
+        if (current) open({...current},true,focused,true,side === 'target' ? 'base' : 'target')
+      }}>并排阅读</button>{/if}
+    {/if}
+    <button aria-pressed={panes.length > 1} onclick={split}>分栏</button>
   </header>
-  <div class="reading-tools">
-    <div class="versions" title={`${model.base ?? 'empty'} → ${model.target ?? 'worktree'}`}>
-      <code>{model.base?.slice(0, 8) ?? '空基准'}</code><span>→</span><code>{model.target?.slice(0, 8) ?? '工作区'}</code>
-      {#if model.base_strategy === 'main-merge-base'}<small>main 的 merge-base</small>
-      {:else if model.base_strategy === 'no-main-merge-base'}<small>无可用 main 合并基准</small>{/if}
-    </div>
-    <span class="bar-spacer"></span>
-    <div class="change-navigation" aria-label="变更导航">
-      <button onclick={() => move(-1)} disabled={!changed.some(item => item.id < (active ?? Infinity))} title="快捷键 K" aria-label="上一处变更">↑</button>
-      <span>{nextIndex >= 0 ? `${nextIndex + 1} / ${changed.length}` : `${changed.length} 处变更`}</span>
-      <button onclick={() => move(1)} disabled={!changed.some(item => item.id > (active ?? -1))} title="快捷键 J" aria-label="下一处变更">↓</button>
-    </div>
-    <button onclick={() => (allNotes = !allNotes)} aria-pressed={allNotes}>{allNotes ? '恢复局部知识折叠' : '展开全部局部知识'}</button>
-    {#if !view.static_site}<button onclick={() => operation('inspect')} disabled={pending}>检查快照</button><button onclick={() => operation('refresh')} disabled={pending}>刷新</button>{/if}
-  </div>
-  {#if error}<div class="message error" role="alert">{error}</div>{/if}
-  {#if view.changed}<div class="message" role="status">比较范围已变化，当前显示上一次快照。<button onclick={() => operation('refresh')}>刷新快照</button></div>{/if}
-  {#if notice}<div class="message" role="status">{notice}<button onclick={() => { notice = ''; share = '' }} aria-label="关闭提示">×</button></div>{/if}
-  {#if share}<textarea id="reference-text" aria-label="复制引用内容" readonly value={share}></textarea>{/if}
-  <div class="pane-picker" aria-label="阅读区域">
-    <button onclick={() => narrowPane = 'reader'} aria-pressed={narrowPane === 'reader'}>知识正文</button>
-    <button onclick={() => narrowPane = 'source'} aria-pressed={narrowPane === 'source'}>关联实现</button>
-  </div>
-  <main class="workspace" class:mobile-source={narrowPane === 'source'} bind:this={workspace} style:grid-template-columns={`minmax(0, ${split}fr) 9px minmax(0, ${100 - split}fr)`}>
-    <section class="manuscript" aria-label="知识正文" bind:this={reader} onscroll={savePosition}>
-      <div class="sheet">
-        <h1>{model.title === 'Claristruct' ? view.repository : model.title}</h1>
-        {#if documentGroups.length}
-          <nav class="contents" aria-label="文档目录">
-            {#each documentGroups as [path, blocks]}
-              <button onclick={() => select(blocks.find(item => !item.deleted) ?? blocks[0], true)}>{path}</button>
-            {/each}
-            {#if indexed.length}<a href="#change-index">变更索引</a>{/if}
+  <div class="repository-layout" style:--sidebar={sidebar+'px'}>
+    {#if explorer}
+      <aside class="repository-sidebar">
+        <div class="repository-search">
+          <input id="repository-search" aria-label="查找路径" placeholder="查找路径" bind:value={query} oninput={stopSearch} />
+          {#if query.trim()}<button onclick={contentSearch} disabled={searching}>{searching ? '搜索中' : '搜索内容'}</button>{/if}
+        </div>
+        {#if query.trim()}
+          <nav aria-label="搜索结果">
+            {#each pathResults as file (file.path)}<button class="tree-hit" onclick={() => open({kind:'file',path:file.path})}>{file.path}</button>{/each}
+            {#each contentResults as hit}<button class="tree-hit" onclick={() => open({kind:'file',path:hit.path,range:{path:hit.path,start:hit.line,end:hit.line}})}>{hit.path}:{hit.line}<small>{hit.text}</small></button>{/each}
+            {#if !pathResults.length && !contentResults.length && !searching}<p>没有匹配路径。</p>{/if}
           </nav>
+        {:else}<nav aria-label="仓库文件树">{@render directory(fileTree,0)}</nav>{/if}
+      </aside>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div class="repository-divider" role="separator" aria-label="调整目录宽度" aria-orientation="vertical" aria-valuenow={sidebar} tabindex="0"
+        onpointerdown={event => resize(event,'side')} onkeydown={event => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); sidebar = Math.max(168,Math.min(430,sidebar+(event.key === 'ArrowLeft' ? -16 : 16))) }
+        }}></div>
+    {/if}
+    <main class="repository-panes" bind:this={panesElement}>
+      {#each panes as pane, index (pane.id)}
+        {#if index}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div class="repository-divider" role="separator" aria-label="调整分栏宽度" aria-orientation="vertical" aria-valuenow={ratio} tabindex="0"
+            onpointerdown={event => resize(event,'split')} onkeydown={event => {
+              if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); ratio = Math.max(24,Math.min(76,ratio+(event.key === 'ArrowLeft' ? -5 : 5))) }
+            }}></div>
         {/if}
-        {#if !model.changes.length}<p class="no-change">当前比较范围没有变更。可继续阅读全文与源码。</p>{/if}
-        {#each documentGroups as [path, blocks] (path)}
-          <section class="document-section" aria-label={path}>
-            <div class="document-path"><span>{path}</span>{#if fileStats.has(path)}<button onclick={() => showDiff(path)}>Markdown Diff</button>{/if}</div>
-            {#each blocks as item (item.id)}
-              {@const ownChange = matches(item, change => change.path === item.document)}
-              {@const linkedChange = matches(item, change => change.path !== item.document)}
-              <article id={'focus-' + item.id} class="passage" class:selected={active === item.id} class:document-edit={ownChange} class:deletion={item.deleted} class:linked-edit={linkedChange} data-change={item.changes.length ? 'true' : undefined}>
-                <button class="passage-select" aria-label={'聚焦 ' + item.title + (item.deleted ? '（旧版）' : '')} aria-pressed={active === item.id} onclick={() => select(item)} title={item.deleted ? '旧版本' : ownChange ? '文档变化' : linkedChange ? '关联实现变化' : '聚焦此段'}>
-                  {item.deleted ? '−' : ownChange ? '+' : linkedChange ? '↗' : '·'}
-                </button>
-                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                <div class="prose" onclick={event => {
-                  if ((event.target as HTMLElement).closest('a[data-reference]')) linkClick(event, item)
-                  else if (!(event.target as HTMLElement).closest('a') && !window.getSelection()?.toString()) void select(item)
-                }}>
-                  {@html renderPassage(item, blocks)}
-                </div>
-                {@render localNotes(item)}
-              </article>
-            {/each}
-          </section>
-        {/each}
-        {#if indexed.length}
-          <section class="change-index" id="change-index" aria-label="变更索引">
-            <h2>变更索引</h2>
-            {#each indexed as [path, groups] (path)}
-              <section class="index-file">
-                <div class="index-heading">
-                  <h3 title={path}>{displayPath(path)}</h3>
-                  {#if isDocument(path)}<button onclick={() => showDiff(path)}>Markdown Diff</button>{/if}
-                </div>
-                {#each groups as item (item.id)}
-                  {@const entries = item.changes.flatMap(id => changes.get(id) ?? [])}
-                  <div id={'focus-' + item.id} class="index-entry" class:selected={active === item.id} data-change="true">
-                    <button aria-pressed={active === item.id} onclick={() => select(item)}>
-                      {#each ['target', 'base'] as side}
-                        {@const lines = entries.filter(change => change.side === side && change.line !== null).map(change => change.line!)}
-                        {#if lines.length}<span class:added={side === 'target'} class:removed={side === 'base'}>{side === 'target' ? '+' : '−'}{lines[0]}{lines.length > 1 ? '–' + lines.at(-1) : ''}</span>{/if}
-                      {/each}
-                      {#if entries.some(change => change.side === 'metadata')}<span>文件变化</span>{/if}
-                    </button>
-                    {@render localNotes(item)}
-                  </div>
-                {/each}
-              </section>
-            {/each}
-          </section>
-        {/if}
-        {#if model.work_record && !view.static_site}
-          {@const work = model.work_record}
-          <details class="diagnostics">
-            <summary>AI 工作记录</summary>
-            {#each [{ label: '检查', entry: work.check }, { label: '自查', entry: work.self_check }] as {label, entry}}
-              {#if entry}<p>{label}{entry.tool_version === view.tool_version && entry.fingerprint === model.fingerprint && work.base === model.base ? '对应当前快照' : '来自其他快照或版本'}</p>{/if}
-            {/each}
-            {#each Object.values(work.self_check?.responses ?? {}) as answer}
-              <p>{answer.handoff ? '待讨论 · ' : ''}{answer.response}</p>
-            {/each}
-          </details>
-        {/if}
-        {#if model.diagnostics.length}
-          <details class="diagnostics">
-            <summary>工程检查 · {model.diagnostics.length}</summary>
-            <ul>{#each model.diagnostics as item}<li><strong>{item.level}</strong> <code>{item.path}</code> {item.detail}</li>{/each}</ul>
-          </details>
-        {/if}
-      </div>
-    </section>
-
-    <button class="divider" aria-label="调整分栏宽度" title="拖动调整分栏，方向键微调" onpointerdown={resize} onkeydown={event => {
-      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        event.preventDefault(); split = Math.max(28, Math.min(72, split + (event.key === 'ArrowLeft' ? -3 : 3))); savePosition()
-      }
-    }}></button>
-
-    <section class="implementation" aria-label="关联实现">
-      <div class="source-toolbar">
-        <strong>{diffText !== undefined ? diffTitle : exploration ? '源码探索' : '关联实现'}</strong>
-        <span class="bar-spacer"></span>
-        {#if exploration || diffText !== undefined}<button onclick={returnToSource}>返回关联实现</button>{/if}
-        <button onclick={() => showDiff(null)}>完整 Diff</button>
-        <button aria-expanded={overview} onclick={() => overview = !overview}>工程全景 {overview ? '▴' : '▾'}</button>
-      </div>
-      {#if overview}
-        <nav class="overview" aria-label="工程全景">
-          {@render directory(panorama)}
-        </nav>
-      {/if}
-      {#if diffText === undefined}
-        <div class="source-options">
-          <label><input type="checkbox" bind:checked={showOriginal} /> 原始源码</label>
-          {#if !exploration || exploration.end !== Infinity}<label><input type="checkbox" bind:checked={fullFiles} /> 完整文件</label>{/if}
-          {#if focus || exploration}<button onclick={() => copyReference()}>复制引用</button>{/if}
-        </div>
-      {/if}
-      <div class="source-scroll" bind:this={source}>
-        {#if diffText !== undefined}
-          <pre class="raw-diff">{diffText}</pre>
-        {:else if sourcePaths.length}
-          {#each sourcePaths as path (path)}
-            {@const file = files.get(path)!}
-            {@const lines = rowsFor(file)}
-            <section class="source-file" aria-label={path}>
-              <div class="source-path"><code>{displayPath(path)}</code><button onclick={() => showDiff(path)}>文件 Diff</button><button onclick={() => copyReference(path)}>引用</button></div>
-              {#if !lines.length}<p class="empty-source">{file.before === null && file.after === null ? file.identity : '当前范围无可显示源码，可查看原始源码或文件 Diff。'}</p>{/if}
-              <div class="code-window">
-                {#each lines as row, i (row.side + row.number)}
-                  {#if row.side === 'target' && i > 0 && lines[i - 1].side === 'target' && row.number > lines[i - 1].number + 1}<div class="code-gap" aria-label="已折叠非关联上下文">···</div>{/if}
-                  <div class="code-line" class:diff-add={row.change && row.side === 'target'} class:diff-remove={row.change && row.side === 'base'} data-side={row.side} data-line={row.number}>
-                    <span class="sign" aria-label={row.change ? row.side === 'target' ? '新增' : '删除' : undefined}>{row.change ? row.side === 'target' ? '+' : '−' : ''}</span>
-                    <span class="line-number" title={row.side === 'base' ? '基准行号' : '目标行号'}>{row.number}</span>
-                    <code>{#each row.fragments as token}<span class={token.kind} class:edited={token.edited}>{#if !token.opaque && !token.edited}{#each token.text.split(/([A-Za-z_][A-Za-z_0-9]*)/g) as word, index}{@const definition = index % 2 ? symbol(path, word, row.side) : undefined}{#if definition}<button class="symbol" onclick={() => explore({ ...definition, side: row.side === 'base' ? 'base' : undefined })} title={definition.path + ':' + definition.start}>{word}</button>{:else}{word}{/if}{/each}{:else}{token.text}{/if}</span>{/each}</code>
-                  </div>
-                {/each}
+        <section class="repository-pane" aria-label={'阅读栏 ' + (index + 1)} style:flex-grow={panes.length === 1 ? 100 : index === 0 ? ratio : 100-ratio}>
+          <div class="repository-tabs" aria-label="阅读标签">
+            {#each pane.tabs as tab (tab.id)}
+              <div class="repository-tab" class:active={pane.active === tab.id}>
+                <button aria-pressed={pane.active === tab.id} title={tab.entry.path} onclick={() => activate(pane,tab)}>{label(tab.entry)}{tab.pinned === 'base' ? ' · 基准' : tab.pinned === 'target' ? ' · 目标' : ''}</button>
+                <button aria-label={'关闭 ' + label(tab.entry)} onclick={() => close(pane,tab.id)}>×</button>
               </div>
-            </section>
-          {/each}
-        {:else}
-          <p class="empty-source">{focus?.document ? '此段暂无关联实现。' : '在正文或变更索引中选择一个位置。'}</p>
-        {/if}
-      </div>
-    </section>
-  </main>
-{:else if error}<p class="message error" role="alert">{error}</p>
-{:else}<p class="message" role="status">正在读取 Git 快照…</p>{/if}
-
-{#snippet localNotes(item: Focus)}
-  {@const notes = notesByFocus.get(item.id) ?? []}
-  {#if notes.length && (allNotes || active === item.id)}
-    <aside class="local-notes" aria-label="局部知识">
-      {#each notes as {path, side, note, change}}
-        <div class="knowledge-note" class:diff-add={change && side === 'target'} class:diff-remove={change && side === 'base'}>
-          <button onclick={() => { showOriginal = true; explore({ path, start: note.span.line, end: note.span.end_line, side: side === 'base' ? 'base' : undefined }) }}>
-            {change ? side === 'base' ? '− ' : '+ ' : ''}{note.kind === 'docstring' ? '契约' : '注释'} · {path.split('/').at(-1)}:{note.span.line}{side === 'base' ? '（旧版）' : ''}
-          </button>
-          <pre>{note.plain}</pre>
-        </div>
+            {/each}
+          </div>
+          <div class="repository-tab-stack">
+            {#each pane.tabs as tab (tab.id)}
+              <div class="repository-tab-page" hidden={pane.active !== tab.id} onfocusin={() => focused=pane.id}>
+                <RepositoryPane entry={tab.entry} {view} side={tab.pinned ?? side} {root} folders={folderMaps[tab.pinned ?? side]} {payload} {ensureFile}
+                  open={(entry,other) => open(entry,other,pane.id,true,tab.pinned)} copy={entry => copy(entry,tab.pinned ?? side)} active={pane.active === tab.id}/>
+              </div>
+            {/each}
+          </div>
+        </section>
       {/each}
-    </aside>
-  {/if}
-{/snippet}
+    </main>
+  </div>
+  <footer class="repository-status">
+    <span>{side === 'base' ? '基准' : '目标'} · {currentCommit?.title ?? view.model.title} · {currentCommit?.id.slice(0,8) ?? ''}</span>
+    <span role="status">{pendingBase ? '正在读取比较基准…' : activity}</span>
+  </footer>
+{/if}
 
-{#snippet directory(folder: Folder)}
-  {#each folder.files as file (file.path)}
-    {@const stats = fileStats.get(file.path)}
-    <div class="overview-file" class:located={sourcePaths.includes(file.path)}>
-      <span class="overview-path">
-        <button title={file.path} aria-current={sourcePaths.includes(file.path) ? 'location' : undefined} onclick={() => {
-          if (isDocument(file.path)) {
-            const first = documentGroups.find(([path]) => path === file.path)?.[1]?.[0]
-            if (first) { narrowPane = 'reader'; void select(first, true) }
-            else void showDiff(file.path)
-          } else explore({ path: file.path, start: 1, end: Infinity, side: file.present_after ? undefined : 'base' })
-        }}>{file.path.split('/').at(-1)}</button>
-      </span>
-      {#if stats}
-        <button class="distribution" title="跳到此文件的首处变更" onclick={() => {
-          const item = changed.find(item => matches(item, change => change.path === file.path))
-          if (item) { narrowPane = 'reader'; void select(item, true) }
-        }}><span class="added">+{stats.added}</span> <span class="removed">−{stats.removed}</span>{stats.other ? ' · 文件' : ''}</button>
-      {/if}
-    </div>
-  {/each}
-  {#each folder.folders as child (child.path)}
-    <details class="overview-folder" open={sourcePaths.some(path => path.startsWith(child.path + '/')) ||
-      [...fileStats.keys()].some(path => path.startsWith(child.path + '/'))}>
-      <summary>{child.name}/</summary>
-      <div>{@render directory(child)}</div>
-    </details>
-  {/each}
+{#snippet directory(node:Folder, depth:number)}
+  <div class="repository-row" style:--depth={depth}>
+    <button class="repository-toggle" aria-expanded={!!expanded[node.path]} aria-label={(expanded[node.path] ? '折叠 ' : '展开 ') + (node.path || '仓库')}
+      onclick={() => expanded[node.path]=!expanded[node.path]}>{expanded[node.path] ? '▾' : '▸'}</button>
+    <button class="repository-tree-name" class:current={current?.kind === 'folder' && current.path === node.path} title={node.path || '.'}
+      onclick={() => open({kind:'folder',path:node.path})}>{workspace?.objects[node.path || '.']?.title ?? (node.name || view?.model.title)}</button>
+  </div>
+  {#if expanded[node.path]}
+    {#each node.folders as child (child.path)}{@render directory(child,depth+1)}{/each}
+    {#each node.files as file (file.path)}
+      <div class="repository-row file-row" style:--depth={depth+1}>
+        <button class="repository-tree-name" class:current={current?.kind === 'file' && current.path === file.path}
+          title={file.path} onclick={() => open({kind:'file',path:file.path})}>{file.path.split('/').at(-1)}</button>
+        {#if changed(file)}<button class="change-dot-button" aria-label={'比较 ' + file.path} onclick={() => open({kind:'diff',path:file.path})}>•</button>{/if}
+      </div>
+    {/each}
+  {/if}
 {/snippet}

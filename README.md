@@ -2,45 +2,40 @@
 
 通过结构获得理解（Clarity through structure）。
 
-## 目标
-
-研究面向人与 AI 的知识工程方法，降低复杂系统的理解、维护与验证成本，使人保有对核心知识、意图和信任边界的判断与控制。
-
-**以知识而非产物为维护单位。** 优先表达知识的语义与可验证的意图，按需组织知识，并由同一权威来源生成文档、程序、测试、约束与验证规则、AI 阅读上下文等产物。
-
-Claristruct 是可扩展的知识表达、组织、验证与转换基础设施，而非阅读器、通用编程语言或自建证明器。研究分为相互促进的三个层次：可迁移的知识管理方法、自主设计的知识描述语言及可扩展解析与处理基础设施、真实工程中的实践。方法是核心，语言和工具是方法的实现，阅读器只是其中一种应用。
-
-已决定自主设计独立的标记语言或基于既有语法进行实质扩展，并实现自己的解析器和扩展机制；不再以完整复用 Python、CUE 或其他现有语言作为总体路线。具体语法、数据模型及插件协议仍待研究。
+Claristruct 是一个阅读优先的仓库浏览器。继承成熟代码编辑器的阅读与导航能力，以结构化知识展示、源码关联和 Git 版本比较增强复杂工程的理解、讨论与审核体验。
 
 ## 原则
 
-- **理解优先，广度优先、深度按需**：先建立整体认识，再沿相关对象深入；减少理解局部所需的外部上下文。图解、交互和查询服务于真实认知障碍，追求有效信息密度而非功能数量。
-- **结构性可维护性**：以合理的归属、局部性、封装、接口和单一事实来源控制复杂度。先改善内容组织，再以工具辅助。新认识应重构现有知识，而非默认追加记录。
-- **知识为源**：理论、设计、约束、实现与验证可共同组成知识对象；不预设源码或文档是唯一中心。派生产物可追溯，区分事实、假设、候选方案、已有实现与验证证据。
-- **核心低熵，外围自治**：少量通用机制支持领域自主扩展；不把工具复杂度转嫁给内容作者。不为尚无实际价值的抽象建设机制。
-- **渐进形式化与严格验证**：优先形式化反复依赖、审核成本高且具有实际机器处理价值的意图；允许自然语言和未完成知识共存，明确尚需人工判断的责任。验证只保证明确规格、假设和信任边界内的性质，不以通过测试或编译代替完整正确性。
-- **确定性运行**：AI 参与设计、内容维护与实现，构建、查询、验证与展示不依赖模型推理；复用成熟计算与验证设施，明确输入及运行条件，结果可复现。
-- **持续演进**：以真实工程的使用效果检验设计；复用成熟基础设施，保留替换与重构空间。工具的独立价值与维护成本都需验证。
+- **服务人的真实需求**：让人方便理解工程全貌、深入相关实现、定位反馈对象并比较修改效果；AI 自主阅读、搜索和维护仓库，不重复建设它已擅长的能力。
+- **持续积累与精炼**：新认识优先修订、合并、抽象、删除旧内容，而非机械追加。当前知识维护当前认识，Git 保存历史；工具、提示词及流程同样持续精炼。不以历史投入、功能数量或检查结果作为保留理由。
+- **结构增强而非约束**：仓库目录及原生文件是基础，结构化知识保存有独立价值的设计认识及其关系，按需加入；无需所有文件成为知识对象或满足覆盖要求。知识组织和研究质量由人与 AI 判断。
+- **成熟、轻量、流畅**：复用成熟交互和基础设施；只在真实需求上创新。构建时准备阅读所需的静态信息，运行时轻量，交互时连续。以真实使用效果而非代理指标验证设计。
+- **确定性与边界**：阅读与构建不依赖模型推理；明确快照、来源及发布范围。不执行未经授权的工程代码，不将工具诊断或测试结果视为研究正确性的证明。
 
-## 阅读入口
+## 入口
 
-- [PRODUCT.md](PRODUCT.md)：当前研究方向、候选模型、继承的阅读与版本设计、实验依据；接续研究从 [当前研究入口](PRODUCT.md#8-当前研究入口实践归纳) 开始。
-- [EXPERIENCE.md](EXPERIENCE.md)：可迁移的知识管理和 AI 协作工程经验。
+- [当前产品设计](PRODUCT.md)
+- [Alpha 7 实施交接](HANDOFF.md)
+- [仓库阅读器实验 Demo](https://demo.annouimo.com/claristruct/repository/)
+- [实践经验](EXPERIENCE.md)（历史经验按当前原则理解）
+- [已发布版本](https://github.com/Annouimo/Claristruct/releases)
 
-两个相互补充的实践对象是 [electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真和 Claristruct 自身。通过它们的知识管理提炼、验证和修正通用方法；基础设施成熟后逐步用于管理自身，不要求从第一版即实现自举。验收以人能否在保持必要保障与学习目标的前提下减少重复认知劳动，以及人与 AI 能否更低成本地定位、理解、修改、验证知识为依据。理论推演必须回到真实工程比较收益与成本；不以形式化比例、抽象完备性、功能数量或页面效果代替。
+实际研究案例：[electric-propulsion-lab](https://github.com/Annouimo/electric-propulsion-lab) 的一维 PIC 仿真。先让工具顺手，再回到实际研究。知识工程方法可以继续探索，不把整个研究路线强加给软件。
 
-仅在对应作用域维护当前有效知识；历史由 Git 保存。研究候选不等于已确定规范，不构成开发授权。
+## 启动与构建
 
-## 首版运行
+需要 Git、稳定版 Rust 和 Node.js 24。在 Claristruct 源码目录执行：
 
-首版是由 Git diff 驱动的工程阅读器。当前产品与施工规范以 [HANDOFF-NEXT.md](HANDOFF-NEXT.md) 为准。启动、AI 工作流、静态构建和 PIC 验证见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+```sh
+npm ci --prefix frontend
+npm run build --prefix frontend
+cargo build --locked --release --features embedded-ui
+```
 
-### 安装与离线帮助
+```sh
+target/release/claristruct serve --project /path/to/repo --target HEAD --port 4173
+target/release/claristruct build --project /path/to/repo --base BASE_SHA --target TARGET_SHA --scope . --output ./site
+python3 -m http.server 4173 --directory ./site
+```
 
-正式安装包将通过 [GitHub Releases](https://github.com/Annouimo/Claristruct/releases) 提供。当前开发分支可按 [开发说明](DEVELOPMENT.md) 从源码构建内嵌 UI 的二进制。发布后可直接下载、校验 SHA256，或运行对应平台的安装脚本。
-
-可把下面这段交给 Agent。目标平台没有已发布的产物时，按开发说明构建。
-
-> Install Claristruct from https://github.com/Annouimo/Claristruct following its official installation instructions, then run `claristruct doctor` to verify the installation.
-
-运行 `claristruct guide --agent` 可离线查看当前版本的 AI 工作流、JSON 输入和人工决策边界。安装程序和初始化工程是两个独立操作。
+本地打开 `http://127.0.0.1:4173/`。省略 `--base` 可阅读单个快照。指定仓库子目录可以收窄阅读或发布范围。发布前请检查静态输出：其文件包含范围内的新旧快照和阅读所需数据。查看[知识协议](KNOWLEDGE-WORKSPACE.md)、[阅读指南](guides/user.md)和[开发与验收](DEVELOPMENT.md)。
